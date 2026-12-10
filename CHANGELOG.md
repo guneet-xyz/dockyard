@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/guneet-xyz/dockyard/compare/v0.4.0...v0.4.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **deps:** patch dependency vulnerabilities across Next.js, Zod, and dev tooling ([#21](https://github.com/guneet-xyz/dockyard/issues/21)) ([f670bfe](https://github.com/guneet-xyz/dockyard/commit/f670bfe34d8bc1605eadf088efa37425010dd70d)), closes [#20](https://github.com/guneet-xyz/dockyard/issues/20)
+
 ## [0.4.0](https://github.com/guneet-xyz/dockyard/compare/v0.3.1...v0.4.0) (2026-11-20)
 
 
