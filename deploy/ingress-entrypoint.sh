@@ -80,6 +80,9 @@ EOF
     }
   }
   handle {
+    request_body {
+      max_size 8MB
+    }
     encode zstd gzip
     reverse_proxy $web_url
   }
