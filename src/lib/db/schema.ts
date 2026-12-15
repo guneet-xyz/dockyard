@@ -161,8 +161,16 @@ export const auditEvents = pgTable(
 )
 
 // Shared between app instances; failed credential checks never reset on a restart.
-export const loginAttempts = pgTable("login_attempts", {
-  key: text("key").primaryKey(),
-  count: integer("count").notNull().default(1),
-  resetAt: timestamp("reset_at", { withTimezone: true }).notNull(),
-})
+export const loginAttempts = pgTable(
+  "login_attempts",
+  {
+    key: text("key").primaryKey(),
+    subject: text("subject"),
+    count: integer("count").notNull().default(1),
+    resetAt: timestamp("reset_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    index("login_attempts_reset_idx").on(table.resetAt),
+    index("login_attempts_subject_idx").on(table.subject),
+  ],
+)

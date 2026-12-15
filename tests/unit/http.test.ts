@@ -1,14 +1,17 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 
 import {
   apiError,
   assertSameOrigin,
+  clientIp,
   HttpError,
   jsonBody,
   readBodyBytes,
   readBodyText,
 } from "@/lib/http"
+
+afterEach(() => vi.unstubAllEnvs())
 
 function streamingRequest(
   chunks: Uint8Array[],
@@ -192,5 +195,127 @@ describe("HTTP security", () => {
     const result = z.string().safeParse(123)
     if (!result.success) expect(apiError(result.error).status).toBe(400)
     expect(apiError(new SyntaxError()).status).toBe(400)
+  })
+})
+
+describe("clientIp extraction", () => {
+  it("takes the rightmost valid IP in X-Forwarded-For when TRUSTED_PROXIES is empty, ignoring spoofed leftmost headers", () => {
+    vi.stubEnv("TRUSTED_PROXIES", undefined)
+    const request = new Request("http://localhost/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "1.2.3.4, 198.51.100.9, 203.0.113.5",
+      },
+    })
+    expect(clientIp(request)).toBe("203.0.113.5")
+  })
+
+  it("walks X-Forwarded-For right-to-left skipping TRUSTED_PROXIES IPv4 CIDRs and ignores spoofed entries to the left", () => {
+    vi.stubEnv("TRUSTED_PROXIES", "10.88.0.0/16, 172.16.0.0/12")
+    const request = new Request("http://localhost/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "198.51.100.9, 203.0.113.5, 10.88.0.2, 172.18.0.4",
+      },
+    })
+    expect(clientIp(request)).toBe("203.0.113.5")
+
+    // Exact CIDR boundary check: 172.32.0.1 is outside 172.16.0.0/12.
+    const outsideBoundary = new Request("http://localhost/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "198.51.100.1, 172.32.0.1, 172.31.255.254",
+      },
+    })
+    expect(clientIp(outsideBoundary)).toBe("172.32.0.1")
+  })
+
+  it("supports IPv6 CIDRs, canonicalizes IPv6 formatting, and normalizes IPv4-mapped IPv6 addresses", () => {
+    vi.stubEnv("TRUSTED_PROXIES", "10.88.0.0/16 fd00::/8 2001:db8:abcd::/48")
+
+    const mapped = new Request("http://localhost/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "::ffff:203.0.113.7, ::ffff:10.88.0.2",
+      },
+    })
+    expect(clientIp(mapped)).toBe("203.0.113.7")
+
+    const mappedHex = new Request("http://localhost/api/auth/login", {
+      headers: {
+        "x-forwarded-for": "::ffff:cb00:7107",
+      },
+    })
+    expect(clientIp(mappedHex)).toBe("203.0.113.7")
+
+    const ipv6 = new Request("http://localhost/api/auth/login", {
+      headers: {
+        "x-forwarded-for":
+          "2001:0DB8:0000:0000:0000:0000:0000:0009, 2001:db8:abcd::1, fd12::5",
+      },
+    })
+    expect(clientIp(ipv6)).toBe("2001:db8::9")
+  })
+
+  it("handles /0, /32, and /128 CIDR prefix edge cases cleanly", () => {
+    vi.stubEnv("TRUSTED_PROXIES", "10.88.0.2/32 2001:db8::1/128")
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-forwarded-for": "10.88.0.3, 10.88.0.2" },
+        }),
+      ),
+    ).toBe("10.88.0.3")
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-forwarded-for": "2001:db8::2, 2001:db8::1" },
+        }),
+      ),
+    ).toBe("2001:db8::2")
+
+    // When all hops are trusted (including via /0), return the leftmost trusted hop.
+    vi.stubEnv("TRUSTED_PROXIES", "0.0.0.0/0 ::/0")
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-forwarded-for": "10.88.0.5, 10.88.0.2" },
+        }),
+      ),
+    ).toBe("10.88.0.5")
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-forwarded-for": "2001:db8::5, fd00::1" },
+        }),
+      ),
+    ).toBe("2001:db8::5")
+  })
+
+  it("does not trust spoofed entries to the left of a malformed hop and falls back safely", () => {
+    vi.stubEnv("TRUSTED_PROXIES", "10.88.0.0/16")
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-forwarded-for": "198.51.100.9, not-an-ip, 10.88.0.2" },
+        }),
+      ),
+    ).toBe("unknown")
+
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-real-ip": "::ffff:198.51.100.12" },
+        }),
+      ),
+    ).toBe("198.51.100.12")
+
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-real-ip": "invalid-ip" },
+        }),
+      ),
+    ).toBe("unknown")
+
+    expect(clientIp(new Request("http://localhost/api/auth/login"))).toBe(
+      "unknown",
+    )
   })
 })

@@ -3,10 +3,10 @@ import { NextResponse } from "next/server"
 import { z } from "zod"
 
 import { assertKeyRotatable, generateKeyCredentials } from "@/lib/access-keys"
-import { credentialAttemptKey, requireUser } from "@/lib/auth"
+import { clearSubjectCredentialAttempts, requireUser } from "@/lib/auth"
 import { config } from "@/lib/config"
 import { db } from "@/lib/db"
-import { accessKeys, auditEvents, loginAttempts, users } from "@/lib/db/schema"
+import { accessKeys, auditEvents, users } from "@/lib/db/schema"
 import { apiError, assertSameOrigin, HttpError } from "@/lib/http"
 
 export async function POST(
@@ -44,9 +44,7 @@ export async function POST(
         .update(accessKeys)
         .set({ secretHash: rotated.secretHash, rotatedAt, lastUsedAt: null })
         .where(eq(accessKeys.id, id))
-      await tx
-        .delete(loginAttempts)
-        .where(eq(loginAttempts.key, credentialAttemptKey(rotated.username)))
+      await clearSubjectCredentialAttempts(rotated.username, tx)
       await tx.insert(auditEvents).values({
         actor: actor.username,
         action: "key.rotate",

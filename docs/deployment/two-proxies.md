@@ -27,12 +27,16 @@ INGRESS_BIND_ADDRESS=127.0.0.1
 INGRESS_PORT=3000
 WEB_UPSTREAM_URL=http://web:3000
 REGISTRY_UPSTREAM_URL=http://registry:5000
+# Match the IP or CIDR that Dockyard ingress sees from your edge proxy:
+# use the host/bridge IP (or subnet) so per-IP credential throttling sees real clients.
+TRUSTED_PROXIES=172.16.0.0/12
 ```
 
 The two URL values intentionally differ:
 
 - `APP_URL` is the public HTTPS origin. Web uses it for origin checks, secure cookies, Docker commands, and the registry's token realm.
 - `INGRESS_PUBLIC_URL` selects **HTTP** for the internal gateway. The current Compose file defaults this independently to HTTP, even when `APP_URL` is HTTPS. Older versions inherited `APP_URL`, so explicitly setting it remains important when upgrading those deployments.
+- `TRUSTED_PROXIES` lists the IP addresses or CIDRs of your upstream edge proxy (comma- or whitespace-separated). Without it, Dockyard ingress strips incoming `X-Forwarded-For` headers and every request appears to come from the edge proxy's address, causing all users to share one per-IP credential throttle bucket. Restrict it to the exact proxy IP or dedicated proxy bridge subnet so untrusted clients cannot spoof `X-Forwarded-For`.
 
 In HTTP mode, `localhost:3000` in the ingress URL does not tell Caddy to connect to localhost or listen on container port 3000. Ingress listens on container port 80; the Compose port mapping publishes it on host port 3000. The outer proxy's actual upstream must match that published address, or `ingress:80` on a shared container network. See [URL, TLS, and port configuration](../configuration.md) for the full variable logic and redirect-loop explanation.
 
@@ -115,7 +119,7 @@ Web login should work without origin errors and should set a Secure/HttpOnly ses
 - Attach the edge proxy to Dockyard's Compose network and proxy to `ingress:80`. The default project network is `dockyard_default`; it changes if you use `-p`. Use a managed/shared Docker network in production if that fits your infrastructure.
 - Or explicitly configure a reachable Docker host gateway address and a private/firewalled host binding. A localhost-only published port is not generally reachable from an unrelated container.
 
-Do not expose a plaintext gateway to the public internet merely to connect another container. Web and registry remain internal; the edge should target **ingress**, not `web` alone.
+Do not expose a plaintext gateway to the public internet merely to connect another container. Web and registry remain internal; the edge should target **ingress**, not `web` alone. Set `TRUSTED_PROXIES` in `.env` to the shared proxy network subnet (or the edge container's static IP) and recreate both `web` and `ingress` so Dockyard's per-IP login and registry token throttling identifies real client IPs rather than the edge container's bridge IP.
 
 ## Troubleshooting
 

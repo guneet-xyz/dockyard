@@ -1,3 +1,4 @@
+import { parseTrustedProxies } from "./ip"
 import type { Visibility } from "./types"
 
 export const config = {
@@ -27,5 +28,8 @@ export const config = {
   },
   get secureCookies() {
     return new URL(this.appUrl).protocol === "https:"
+  },
+  get trustedProxies() {
+    return parseTrustedProxies(process.env.TRUSTED_PROXIES)
   },
 }

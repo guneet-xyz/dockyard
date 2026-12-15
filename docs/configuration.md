@@ -26,6 +26,7 @@ Host port 3000 → ingress container port 80     ← INGRESS_PORT / Docker mappi
 | `INGRESS_BIND_ADDRESS`  | Docker Compose                 | The host network interface on which the published ingress port is bound.                                                                                   |
 | `INGRESS_PORT`          | Docker Compose                 | The host port forwarded to ingress's container port **80** in the supplied HTTP Compose configuration.                                                     |
 | `REGISTRY_INTERNAL_URL` | Web                            | The URL web uses for its own authenticated registry metadata requests. Compose fixes this to `http://registry:5000`; this is not a public client endpoint. |
+| `TRUSTED_PROXIES`       | Web and ingress                | Optional comma- or whitespace-separated IPv4/IPv6 addresses or CIDRs of upstream proxies permitted to forward `X-Forwarded-For` for per-IP throttling.     |
 
 ### `APP_URL`: identity of the public application
 
@@ -90,6 +91,18 @@ Compose publishes `127.0.0.1:3000:80`. The outer proxy should therefore forward 
 If the outer proxy is a container on the same Docker network, its upstream is normally `http://ingress:80`, not `http://127.0.0.1:3000`. See [containerized edge proxies](deployment/two-proxies.md#containerized-edge-proxies).
 
 Changing the internal host port behind an edge proxy does not necessarily change `APP_URL`: the browser may still use standard HTTPS port 443. Only when clients connect directly to the changed host port should the public `APP_URL` port change with it.
+
+### `TRUSTED_PROXIES`: real client IPs behind an edge proxy
+
+Leave `TRUSTED_PROXIES` empty when clients connect directly to Dockyard ingress. By default, ingress ignores untrusted client `X-Forwarded-For` headers and `web` uses the rightmost valid IP in `X-Forwarded-For`, preventing clients from spoofing their address.
+
+When an upstream reverse proxy sits in front of Dockyard (for example, in a [two-proxy setup](deployment/two-proxies.md)), set `TRUSTED_PROXIES` to the comma- or whitespace-separated IPv4/IPv6 addresses or CIDRs of that proxy (for example `127.0.0.1,::1` for a host-local edge proxy, or your proxy bridge subnet such as `10.88.0.0/16` for a containerized edge proxy):
+
+```dotenv
+TRUSTED_PROXIES=127.0.0.1,::1
+```
+
+Ingress configures Caddy's `trusted_proxies static` allowlist so it preserves the upstream proxy's forwarded client address instead of replacing it, and `web` strips matching trusted hops from right to left when computing the client IP for login and token throttling. Recreate both `web` and `ingress` after changing `TRUSTED_PROXIES`.
 
 ## Recommended combinations
 

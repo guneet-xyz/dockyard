@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import { ZodError } from "zod"
 
 import { config } from "./config"
+import { isIpTrusted, parseIp } from "./ip"
 
 export const DEFAULT_JSON_BODY_BYTES = 16_384
 
@@ -12,6 +13,38 @@ export class HttpError extends Error {
   ) {
     super(message)
   }
+}
+
+export function clientIp(request: Request): string {
+  const forwardedFor = request.headers.get("x-forwarded-for")
+  if (forwardedFor) {
+    const trustedProxies = config.trustedProxies
+    const hops = forwardedFor
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean)
+    let fallbackTrusted: string | null = null
+    for (let index = hops.length - 1; index >= 0; index--) {
+      const parsed = parseIp(hops[index]!)
+      if (!parsed) {
+        // Stop on a malformed hop so an untrusted client cannot smuggle an IP to its left.
+        fallbackTrusted = null
+        break
+      }
+      if (isIpTrusted(parsed, trustedProxies)) {
+        fallbackTrusted = parsed.normalized
+        continue
+      }
+      return parsed.normalized
+    }
+    if (fallbackTrusted) return fallbackTrusted
+  }
+  const realIp = request.headers.get("x-real-ip")
+  if (realIp) {
+    const parsed = parseIp(realIp)
+    if (parsed) return parsed.normalized
+  }
+  return "unknown"
 }
 
 export function assertSameOrigin(request: Request) {
