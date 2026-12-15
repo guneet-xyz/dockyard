@@ -1,13 +1,27 @@
 import { config } from "./config"
-import { db } from "./db"
-import { projects as projectTable } from "./db/schema"
-import { logoReferences } from "./logo-references"
 import { summarizeProjects } from "./projects"
-import { listRepositories } from "./registry"
+import { listRepositoriesWithContext } from "./registry"
 import type { PopularOverview, Project, Repository } from "./types"
 
 export const POPULAR_PROJECT_LIMIT = 6
 export const POPULAR_IMAGE_LIMIT = 8
+export const POPULAR_CACHE_TTL_MS = 30_000
+
+type PendingPopular = {
+  promise: Promise<PopularOverview>
+  invalidated: boolean
+}
+
+let popularCache: { overview: PopularOverview; expiresAt: number } | null = null
+let popularPending: PendingPopular | null = null
+
+export function invalidatePopularCache() {
+  popularCache = null
+  if (popularPending) {
+    popularPending.invalidated = true
+    popularPending = null
+  }
+}
 
 function byPopularity(
   a: { name: string; pullCount: number; tagCount: number },
@@ -44,14 +58,39 @@ export function rankPopular(
   }
 }
 
-export async function popularPublic(): Promise<PopularOverview> {
-  const [rows, images, logos] = await Promise.all([
-    db().select().from(projectTable),
-    listRepositories(null),
-    logoReferences(),
-  ])
+async function computePopularPublic(): Promise<PopularOverview> {
+  const {
+    repositories: images,
+    projects: rows,
+    logos,
+  } = await listRepositoriesWithContext(null)
   return {
     ...rankPopular(summarizeProjects(rows, images, null, logos), images),
     registryHost: config.registryHost,
   }
+}
+
+export async function popularPublic(): Promise<PopularOverview> {
+  if (popularCache && popularCache.expiresAt > Date.now())
+    return popularCache.overview
+  if (popularPending) return popularPending.promise
+  const entry: PendingPopular = {
+    invalidated: false,
+    promise: undefined as unknown as Promise<PopularOverview>,
+  }
+  entry.promise = computePopularPublic()
+    .then((overview) => {
+      if (!entry.invalidated) {
+        popularCache = {
+          overview,
+          expiresAt: Date.now() + POPULAR_CACHE_TTL_MS,
+        }
+      }
+      return overview
+    })
+    .finally(() => {
+      if (popularPending === entry) popularPending = null
+    })
+  popularPending = entry
+  return entry.promise
 }

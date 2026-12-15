@@ -9,6 +9,8 @@ export function usePopular() {
   return useQuery({
     queryKey: ["popular"],
     queryFn: () => api<PopularOverview>("/api/popular"),
-    refetchInterval: 60000,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: false,
   })
 }

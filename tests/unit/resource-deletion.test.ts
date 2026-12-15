@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   deleteManifest: vi.fn(),
   listRepositories: vi.fn(),
   metadata: vi.fn(),
+  invalidateCatalog: vi.fn(),
+  invalidatePopular: vi.fn(),
   transaction: vi.fn(),
   txInsert: vi.fn(),
   txExecute: vi.fn(),
@@ -26,10 +28,14 @@ vi.mock("@/lib/db", () => ({
     insert: () => ({ values: mocks.failureAudit }),
   }),
 }))
+vi.mock("@/lib/popular", () => ({
+  invalidatePopularCache: mocks.invalidatePopular,
+}))
 vi.mock("@/lib/registry", () => ({
   listTags: mocks.tags,
   registryRequest: mocks.request,
   deleteManifest: mocks.deleteManifest,
+  invalidateRegistryCatalogCache: mocks.invalidateCatalog,
   repositoryPath: (name: string) => name,
   repositoryMetadata: mocks.metadata,
   repositoryExists: vi.fn(),
@@ -159,6 +165,8 @@ describe("delete every tagged manifest in an image", () => {
       deleteProject("team", { ...viewer, role: "admin", enabled: false }),
     ).rejects.toThrow("Maintainer")
     expect(mocks.request).not.toHaveBeenCalled()
+    expect(mocks.invalidateCatalog).not.toHaveBeenCalled()
+    expect(mocks.invalidatePopular).not.toHaveBeenCalled()
   })
 
   it("retains private project/image metadata on a partial project failure and audits the removed manifests", async () => {
@@ -216,5 +224,7 @@ describe("delete every tagged manifest in an image", () => {
       target: "team",
       details: { deletedManifests: 1 },
     })
+    expect(mocks.invalidateCatalog).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
   })
 })

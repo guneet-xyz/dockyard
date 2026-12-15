@@ -6,10 +6,12 @@ import { repositories } from "@/lib/db/schema"
 import { apiError, assertSameOrigin, HttpError, jsonBody } from "@/lib/http"
 import { logoReferences } from "@/lib/logo-references"
 import { canWrite } from "@/lib/permissions"
+import { invalidatePopularCache } from "@/lib/popular"
 import { imagePullCounts } from "@/lib/pull-counts"
 import {
   deleteManifest,
   imageTag,
+  invalidateRegistryCatalogCache,
   listTags,
   readableRepository,
   repositoryPath,
@@ -97,6 +99,7 @@ export async function PATCH(request: Request, context: Context) {
           set: { ...input, updatedAt: new Date() },
         })
     })
+    invalidatePopularCache()
     await audit(user.username, "repository.update", name, {
       visibility: input.visibility,
     })
@@ -137,6 +140,8 @@ export async function DELETE(request: Request, context: Context) {
       await readableRepository(name, user, tx)
       await deleteManifest(name, input.digest)
     })
+    invalidateRegistryCatalogCache(name)
+    invalidatePopularCache()
     await audit(user.username, "image.delete", name, { digest: input.digest })
     return NextResponse.json({ ok: true })
   } catch (error) {

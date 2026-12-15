@@ -9,6 +9,7 @@ import { MAX_DESCRIPTION_LENGTH } from "@/lib/description"
 import { apiError, assertSameOrigin, HttpError, jsonBody } from "@/lib/http"
 import { validProjectName } from "@/lib/image-names"
 import { canWrite } from "@/lib/permissions"
+import { invalidatePopularCache } from "@/lib/popular"
 import { listProjects } from "@/lib/projects"
 import { withProjectResource } from "@/lib/resource-locks"
 
@@ -71,6 +72,7 @@ export async function POST(request: Request) {
       return created
     })
     if (!project) throw new HttpError(409, "That project already exists.")
+    invalidatePopularCache()
     await audit(user.username, "project.create", input.name, {
       visibility: input.visibility,
     })

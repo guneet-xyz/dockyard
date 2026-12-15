@@ -6,6 +6,7 @@ import { config } from "@/lib/config"
 import { projects } from "@/lib/db/schema"
 import { apiError, assertSameOrigin, HttpError, jsonBody } from "@/lib/http"
 import { canWrite } from "@/lib/permissions"
+import { invalidatePopularCache } from "@/lib/popular"
 import { readableProject } from "@/lib/projects"
 import { deleteProject } from "@/lib/resource-deletion"
 import { withProjectResource } from "@/lib/resource-locks"
@@ -52,6 +53,7 @@ export async function PATCH(request: Request, context: Context) {
           set: { ...input, updatedAt: new Date() },
         })
     })
+    invalidatePopularCache()
     await audit(user.username, "project.update", name, {
       visibility: input.visibility,
     })

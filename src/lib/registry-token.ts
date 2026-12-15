@@ -5,9 +5,22 @@ import { SignJWT } from "jose"
 import { config } from "./config"
 
 export type RegistryAccess = { type: string; name: string; actions: string[] }
+
+export const SERVICE_TOKEN_SUBJECT = "dockyard-service"
+export const SERVICE_TOKEN_TTL_SECONDS = 300
+export const SERVICE_TOKEN_REFRESH_MARGIN_MS = 60_000
+export const SERVICE_TOKEN_BATCH_SIZE = 50
+export const SERVICE_TOKEN_CACHE_MAX_ENTRIES = 256
+
 let keyMaterial:
   | Promise<{ key: ReturnType<typeof createPrivateKey>; certificate: string }>
   | undefined
+
+type CachedServiceToken = { token: string; expiresAtMs: number }
+type PendingServiceToken = { promise: Promise<string>; invalidated: boolean }
+
+const serviceTokenCache = new Map<string, CachedServiceToken>()
+const serviceTokenPending = new Map<string, PendingServiceToken>()
 
 function signingMaterial() {
   return (keyMaterial ??= (async () => {
@@ -35,8 +48,11 @@ export function registryTokenExpiry(
   now = Math.floor(Date.now() / 1000),
 ) {
   return expiresAt
-    ? Math.min(now + 300, Math.floor(expiresAt.getTime() / 1000))
-    : now + 300
+    ? Math.min(
+        now + SERVICE_TOKEN_TTL_SECONDS,
+        Math.floor(expiresAt.getTime() / 1000),
+      )
+    : now + SERVICE_TOKEN_TTL_SECONDS
 }
 
 export async function signRegistryToken(
@@ -55,4 +71,111 @@ export async function signRegistryToken(
     .setExpirationTime(registryTokenExpiry(expiresAt))
     .setJti(randomUUID())
     .sign(key)
+}
+
+function normalizeAccess(access: RegistryAccess[]): RegistryAccess[] {
+  const merged = new Map<
+    string,
+    { type: string; name: string; actions: Set<string> }
+  >()
+  for (const entry of access) {
+    const key = `${entry.type}\0${entry.name}`
+    let current = merged.get(key)
+    if (!current) {
+      current = { type: entry.type, name: entry.name, actions: new Set() }
+      merged.set(key, current)
+    }
+    for (const action of entry.actions) current.actions.add(action)
+  }
+  return [...merged.values()]
+    .map((entry) => ({
+      type: entry.type,
+      name: entry.name,
+      actions: [...entry.actions].sort(),
+    }))
+    .sort(
+      (a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name),
+    )
+}
+
+function storeServiceToken(key: string, token: string, expiresAtMs: number) {
+  const nowMs = Date.now()
+  serviceTokenCache.delete(key)
+  if (serviceTokenCache.size >= SERVICE_TOKEN_CACHE_MAX_ENTRIES) {
+    for (const [entryKey, entry] of serviceTokenCache) {
+      if (entry.expiresAtMs - nowMs < SERVICE_TOKEN_REFRESH_MARGIN_MS)
+        serviceTokenCache.delete(entryKey)
+    }
+  }
+  while (serviceTokenCache.size >= SERVICE_TOKEN_CACHE_MAX_ENTRIES) {
+    const oldest = serviceTokenCache.keys().next().value
+    if (oldest === undefined) break
+    serviceTokenCache.delete(oldest)
+  }
+  serviceTokenCache.set(key, { token, expiresAtMs })
+}
+
+export function resetServiceTokenCache() {
+  serviceTokenCache.clear()
+  for (const pending of serviceTokenPending.values()) pending.invalidated = true
+  serviceTokenPending.clear()
+}
+
+// Cache internal service tokens only; external user/key tokens always use signRegistryToken directly.
+export async function serviceRegistryToken(
+  access: RegistryAccess[],
+): Promise<string> {
+  const normalized = normalizeAccess(access)
+  const key = JSON.stringify(normalized)
+  const nowMs = Date.now()
+  const cached = serviceTokenCache.get(key)
+  if (cached) {
+    if (cached.expiresAtMs - nowMs >= SERVICE_TOKEN_REFRESH_MARGIN_MS) {
+      serviceTokenCache.delete(key)
+      serviceTokenCache.set(key, cached)
+      return cached.token
+    }
+    serviceTokenCache.delete(key)
+  }
+  const existing = serviceTokenPending.get(key)
+  if (existing) return existing.promise
+  const expiresAtMs = registryTokenExpiry(null, Math.floor(nowMs / 1000)) * 1000
+  const entry: PendingServiceToken = {
+    invalidated: false,
+    promise: undefined as unknown as Promise<string>,
+  }
+  entry.promise = signRegistryToken(SERVICE_TOKEN_SUBJECT, normalized)
+    .then((token) => {
+      if (!entry.invalidated) storeServiceToken(key, token, expiresAtMs)
+      return token
+    })
+    .finally(() => {
+      if (serviceTokenPending.get(key) === entry)
+        serviceTokenPending.delete(key)
+    })
+  serviceTokenPending.set(key, entry)
+  return entry.promise
+}
+
+// Batch repository pull scopes into bounded multi-scope JWTs so catalog refreshes
+// sign O(N / batchSize) tokens on cold start and 0 tokens while cached.
+export async function serviceRepositoryPullTokens(
+  names: string[],
+  batchSize = SERVICE_TOKEN_BATCH_SIZE,
+): Promise<Map<string, string>> {
+  const unique = [...new Set(names)].sort()
+  const tokens = new Map<string, string>()
+  const size = Math.max(1, batchSize)
+  for (let i = 0; i < unique.length; i += size) {
+    const chunk = unique.slice(i, i + size)
+    const token = await serviceRegistryToken(
+      chunk.map((name) => ({
+        type: "repository",
+        name,
+        actions: ["pull"],
+      })),
+    )
+    for (const name of chunk) tokens.set(name, token)
+  }
+  return tokens
 }

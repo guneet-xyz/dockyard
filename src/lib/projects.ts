@@ -5,9 +5,8 @@ import { db, type DatabaseExecutor } from "./db"
 import { projects } from "./db/schema"
 import { HttpError } from "./http"
 import { validProjectName } from "./image-names"
-import { logoReferences } from "./logo-references"
 import { canRead } from "./permissions"
-import { listRepositories } from "./registry"
+import { listRepositoriesWithContext } from "./registry"
 import type { Project, Repository, SessionUser } from "./types"
 
 export async function projectMetadata(
@@ -83,12 +82,15 @@ export function summarizeProjects(
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
-export async function listProjects(user: SessionUser | null) {
-  const [rows, images, logos] = await Promise.all([
-    db().select().from(projects),
-    listRepositories(user),
-    logoReferences(),
-  ])
+export async function listProjects(
+  user: SessionUser | null,
+  connection: DatabaseExecutor = db(),
+) {
+  const {
+    repositories: images,
+    projects: rows,
+    logos,
+  } = await listRepositoriesWithContext(user, connection)
   return {
     projects: summarizeProjects(rows, images, user, logos),
     ungroupedCount: images.filter((image) => !image.projectName).length,
@@ -100,15 +102,20 @@ export async function readableProject(
   user: SessionUser | null,
   connection: DatabaseExecutor = db(),
 ) {
-  const metadata = await projectMetadata(name, connection)
+  if (!validProjectName(name)) throw new HttpError(400, "Invalid project name.")
+  const {
+    repositories: images,
+    projects: rows,
+    logos,
+  } = await listRepositoriesWithContext(user, connection, false, name)
+  const metadata = rows.find((row) => row.name === name)
   if (metadata && (metadata.deletedAt || !canRead(user, metadata.visibility)))
     throw new HttpError(404, "Project not found.")
-  const images = await listRepositories(user, connection, false, name)
   const [project] = summarizeProjects(
     metadata ? [metadata] : [],
     images,
     user,
-    await logoReferences(connection),
+    logos,
   )
   if (!project) throw new HttpError(404, "Project not found.")
   return { project, images }
