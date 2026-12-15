@@ -12,6 +12,40 @@ test("guest can browse without login and has no write controls", async ({
   await expect(
     page.getByRole("heading", { name: "Popular on Dockyard", exact: true }),
   ).toBeVisible()
+  const iconLinks = await page
+    .locator('head link[rel="icon"]')
+    .evaluateAll((elements) =>
+      elements.map((element) => element.getAttribute("href")),
+    )
+  expect(iconLinks).toEqual([
+    "/favicon.ico",
+    "/favicon.svg",
+    "/favicon-32.png",
+    "/favicon-16.png",
+  ])
+  await expect(page.locator('head link[rel="apple-touch-icon"]')).toHaveCount(1)
+  await expect(
+    page.locator('head link[rel="apple-touch-icon"]'),
+  ).toHaveAttribute("href", "/apple-touch-icon.png")
+  await expect(page.locator('head link[rel="manifest"]')).toHaveCount(1)
+  await expect(page.locator('head link[rel="manifest"]')).toHaveAttribute(
+    "href",
+    "/site.webmanifest",
+  )
+  await expect(page.locator('head meta[name="theme-color"]')).toHaveAttribute(
+    "content",
+    "#0e1319",
+  )
+  for (const href of [
+    ...iconLinks,
+    "/apple-touch-icon.png",
+    "/site.webmanifest",
+    "/icon-192.png",
+    "/icon-512.png",
+    "/icon-512-maskable.png",
+  ]) {
+    expect((await page.request.get(href!)).status()).toBe(200)
+  }
   await expect(page.getByText("Guest access", { exact: true })).toBeVisible()
   await expect(
     page.getByRole("navigation", { name: "Administration", exact: true }),

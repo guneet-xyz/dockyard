@@ -137,6 +137,38 @@ async function uploadBlob(name: string, bearer: string, body: string) {
 
 async function main() {
   await check(await browser("/api/health"), 200, "Stack health")
+  const iconAssets: Array<[string, RegExp]> = [
+    ["/favicon.ico", /^image\/(x-icon|vnd\.microsoft\.icon)/],
+    ["/favicon.svg", /^image\/svg\+xml/],
+    ["/favicon-16.png", /^image\/png/],
+    ["/favicon-32.png", /^image\/png/],
+    ["/apple-touch-icon.png", /^image\/png/],
+    ["/icon-192.png", /^image\/png/],
+    ["/icon-512.png", /^image\/png/],
+    ["/icon-512-maskable.png", /^image\/png/],
+  ]
+  for (const [assetPath, contentType] of iconAssets) {
+    const assetResponse = await fetch(`${app}${assetPath}`)
+    assert.equal(assetResponse.status, 200, `Serve ${assetPath}`)
+    assert.match(
+      assetResponse.headers.get("content-type") ?? "",
+      contentType,
+      `Content-Type for ${assetPath}`,
+    )
+    const assetBytes = new Uint8Array(await assetResponse.arrayBuffer())
+    assert.ok(assetBytes.byteLength > 0, `Non-empty body for ${assetPath}`)
+    assertions += 3
+  }
+  const webManifest = await check(
+    await fetch(`${app}/site.webmanifest`),
+    200,
+    "Serve site.webmanifest",
+  )
+  assert.equal(webManifest.name, "Dockyard")
+  assert.equal(webManifest.theme_color, "#0e1319")
+  assert.equal(webManifest.background_color, "#0e1319")
+  assert.ok(Array.isArray(webManifest.icons) && webManifest.icons.length >= 3)
+  assertions += 4
   const challenge = await fetch(`${registry}/v2/`)
   await check(
     challenge.clone(),
