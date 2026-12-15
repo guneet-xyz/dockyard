@@ -5,9 +5,11 @@ import { db, type DatabaseExecutor } from "./db"
 import { auditEvents, projects, repositories, resourceLogos } from "./db/schema"
 import { HttpError } from "./http"
 import { canWrite } from "./permissions"
+import { invalidatePopularCache } from "./popular"
 import { projectMetadata } from "./projects"
 import {
   deleteManifest,
+  invalidateRegistryCatalogCache,
   listRepositories,
   listTags,
   registryRequest,
@@ -131,8 +133,9 @@ export async function deleteImageRepository(name: string, actor: SessionUser) {
   if (!actor.enabled || !canWrite(actor))
     throw new HttpError(403, "Maintainer or administrator access is required.")
   let deletedManifests = 0
+  let completed = false
   try {
-    return await withImageResource(name, async (tx) => {
+    const result = await withImageResource(name, async (tx) => {
       const metadata = await repositoryMetadata(name, tx)
       if (!metadata.configured && !(await repositoryExists(name)))
         throw new HttpError(404, "Image not found.")
@@ -146,6 +149,8 @@ export async function deleteImageRepository(name: string, actor: SessionUser) {
       })
       return { ok: true, deletedManifests }
     })
+    completed = true
+    return result
   } catch (error) {
     return reportPartialFailure(
       actor,
@@ -154,6 +159,11 @@ export async function deleteImageRepository(name: string, actor: SessionUser) {
       deletedManifests,
       error,
     )
+  } finally {
+    if (completed || deletedManifests > 0) {
+      invalidateRegistryCatalogCache(name)
+      invalidatePopularCache()
+    }
   }
 }
 
@@ -161,8 +171,9 @@ export async function deleteProject(name: string, actor: SessionUser) {
   if (!actor.enabled || !canWrite(actor))
     throw new HttpError(403, "Maintainer or administrator access is required.")
   let deletedManifests = 0
+  let completed = false
   try {
-    return await withProjectResource(name, async (tx) => {
+    const result = await withProjectResource(name, async (tx) => {
       const metadata = await projectMetadata(name, tx)
       const images = await listRepositories(actor, tx, true, name)
       if (!metadata && !images.length)
@@ -204,6 +215,8 @@ export async function deleteProject(name: string, actor: SessionUser) {
       })
       return { ok: true, deletedImages: remaining.length, deletedManifests }
     })
+    completed = true
+    return result
   } catch (error) {
     return reportPartialFailure(
       actor,
@@ -212,5 +225,10 @@ export async function deleteProject(name: string, actor: SessionUser) {
       deletedManifests,
       error,
     )
+  } finally {
+    if (completed || deletedManifests > 0) {
+      invalidateRegistryCatalogCache()
+      invalidatePopularCache()
+    }
   }
 }

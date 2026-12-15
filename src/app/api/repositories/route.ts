@@ -9,7 +9,11 @@ import { MAX_DESCRIPTION_LENGTH } from "@/lib/description"
 import { apiError, assertSameOrigin, HttpError, jsonBody } from "@/lib/http"
 import { repositoryIdentity, validImageRepository } from "@/lib/image-names"
 import { canWrite, validRepositoryName } from "@/lib/permissions"
-import { listRepositories } from "@/lib/registry"
+import { invalidatePopularCache } from "@/lib/popular"
+import {
+  invalidateRegistryCatalogCache,
+  listRepositories,
+} from "@/lib/registry"
 import { withImageResource } from "@/lib/resource-locks"
 
 export const dynamic = "force-dynamic"
@@ -108,6 +112,8 @@ export async function POST(request: Request) {
         409,
         "This repository is already configured. Edit it from its detail page.",
       )
+    invalidateRegistryCatalogCache(input.name)
+    invalidatePopularCache()
     await audit(user.username, "repository.create", input.name, {
       visibility: input.visibility,
     })

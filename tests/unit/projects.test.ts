@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import type { DatabaseExecutor } from "@/lib/db"
+import { projects, repositories } from "@/lib/db/schema"
 import {
   effectiveVisibility,
   imageHref,
@@ -7,10 +9,53 @@ import {
   validImageRepository,
   validProjectName,
 } from "@/lib/image-names"
-import { summarizeProjects } from "@/lib/projects"
 import type { Repository, SessionUser } from "@/lib/types"
 
-afterEach(() => vi.unstubAllEnvs())
+const mocks = vi.hoisted(() => ({
+  logoReferences: vi.fn(),
+  pullTotals: vi.fn(),
+  serviceRegistryToken: vi.fn(),
+  serviceRepositoryPullTokens: vi.fn(),
+}))
+
+vi.mock("@/lib/logo-references", () => ({
+  logoReferences: mocks.logoReferences,
+}))
+vi.mock("@/lib/pull-counts", () => ({
+  repositoryPullTotals: mocks.pullTotals,
+}))
+vi.mock("@/lib/registry-token", () => ({
+  serviceRegistryToken: mocks.serviceRegistryToken,
+  serviceRepositoryPullTokens: mocks.serviceRepositoryPullTokens,
+}))
+
+const { listProjects, readableProject, summarizeProjects } =
+  await import("@/lib/projects")
+const { invalidateRegistryCatalogCache } = await import("@/lib/registry")
+
+let fetchMock: ReturnType<typeof vi.fn>
+
+beforeEach(() => {
+  invalidateRegistryCatalogCache()
+  vi.clearAllMocks()
+  mocks.serviceRegistryToken.mockResolvedValue("catalog-token")
+  mocks.serviceRepositoryPullTokens.mockImplementation(
+    async (names: string[]) => new Map(names.map((name) => [name, "pull-jwt"])),
+  )
+  mocks.pullTotals.mockResolvedValue(new Map<string, number>())
+  mocks.logoReferences.mockResolvedValue(
+    new Map([["project:team", "/api/logos?kind=project&name=team&v=1"]]),
+  )
+  fetchMock = vi.fn()
+  vi.stubGlobal("fetch", fetchMock)
+})
+
+afterEach(() => {
+  invalidateRegistryCatalogCache()
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
 const user: SessionUser = {
   id: "test",
@@ -163,5 +208,94 @@ describe("project visibility", () => {
       description: "Reserved",
     })
     expect(grouped.find((project) => project.name === "alpine")).toBeUndefined()
+  })
+})
+
+describe("listProjects and readableProject query deduplication", () => {
+  it("queries projects and logoReferences once in listProjects and readableProject", async () => {
+    let projectQueries = 0
+    const repoRows = [
+      {
+        name: "team/api",
+        description: "",
+        visibility: "public" as const,
+        updatedAt: new Date("2026-12-15T11:00:00Z"),
+        deletedAt: null,
+      },
+      {
+        name: "alpine",
+        description: "",
+        visibility: "public" as const,
+        updatedAt: new Date("2026-12-15T11:00:00Z"),
+        deletedAt: null,
+      },
+    ]
+    const projectRows = [
+      {
+        name: "team",
+        description: "Team project",
+        visibility: "public" as const,
+        updatedAt: new Date("2026-12-15T11:00:00Z"),
+        deletedAt: null,
+      },
+      {
+        name: "secret",
+        description: "Private project",
+        visibility: "private" as const,
+        updatedAt: new Date("2026-12-15T11:00:00Z"),
+        deletedAt: null,
+      },
+    ]
+    const connection = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === projects) {
+            projectQueries++
+            return Promise.resolve(projectRows)
+          }
+          if (table === repositories) return Promise.resolve(repoRows)
+          return Promise.resolve([])
+        },
+      }),
+    } as unknown as DatabaseExecutor
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/v2/_catalog"))
+        return new Response(
+          JSON.stringify({ repositories: ["team/api", "alpine"] }),
+        )
+      if (url.includes("/v2/team/api/tags/list"))
+        return new Response(JSON.stringify({ tags: ["v1"] }))
+      if (url.includes("/v2/alpine/tags/list"))
+        return new Response(JSON.stringify({ tags: ["latest"] }))
+      return new Response(null, { status: 404 })
+    })
+
+    const overview = await listProjects(null, connection)
+    expect(projectQueries).toBe(1)
+    expect(mocks.logoReferences).toHaveBeenCalledTimes(1)
+    expect(overview.ungroupedCount).toBe(1)
+    expect(overview.projects).toHaveLength(1)
+    expect(overview.projects[0]).toMatchObject({
+      name: "team",
+      logoUrl: "/api/logos?kind=project&name=team&v=1",
+      imageCount: 1,
+      tagCount: 1,
+    })
+
+    projectQueries = 0
+    mocks.logoReferences.mockClear()
+    const detail = await readableProject("team", null, connection)
+    expect(projectQueries).toBe(1)
+    expect(mocks.logoReferences).toHaveBeenCalledTimes(1)
+    expect(detail.project.logoUrl).toBe("/api/logos?kind=project&name=team&v=1")
+    expect(detail.images.map((r) => r.name)).toEqual(["team/api"])
+
+    await expect(
+      readableProject("../secret", null, connection),
+    ).rejects.toThrow("Invalid project name.")
+    await expect(readableProject("secret", null, connection)).rejects.toThrow(
+      "Project not found.",
+    )
   })
 })

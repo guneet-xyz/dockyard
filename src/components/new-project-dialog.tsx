@@ -50,6 +50,7 @@ export function NewProjectDialog({
       }),
     onSuccess: () => {
       client.invalidateQueries({ queryKey: ["projects"] })
+      client.invalidateQueries({ queryKey: ["popular"] })
       setOpen(false)
       toast.success("Project created. Add your first image.")
       router.push(`/projects/${name}`)

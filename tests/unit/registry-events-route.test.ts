@@ -1,12 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-vi.mock("@/lib/pull-counts", () => ({
+const mocks = vi.hoisted(() => ({
   pruneRecentPulls: vi.fn(),
   recordPull: vi.fn(),
   retractPublishingLookup: vi.fn(),
+  withImageResource: vi.fn(),
+  invalidateCatalog: vi.fn(),
+  invalidatePopular: vi.fn(),
+}))
+
+vi.mock("@/lib/pull-counts", () => ({
+  pruneRecentPulls: mocks.pruneRecentPulls,
+  recordPull: mocks.recordPull,
+  retractPublishingLookup: mocks.retractPublishingLookup,
 }))
 vi.mock("@/lib/resource-locks", () => ({
-  withImageResource: vi.fn(),
+  withImageResource: mocks.withImageResource,
+}))
+vi.mock("@/lib/registry", () => ({
+  invalidateRegistryCatalogCache: mocks.invalidateCatalog,
+}))
+vi.mock("@/lib/popular", () => ({
+  invalidatePopularCache: mocks.invalidatePopular,
 }))
 
 const { POST } = await import("@/app/api/registry/events/route")
@@ -15,6 +30,7 @@ const SECRET = "a".repeat(40)
 let originalSecret: string | undefined
 
 beforeEach(() => {
+  vi.clearAllMocks()
   originalSecret = process.env.REGISTRY_WEBHOOK_SECRET
   process.env.REGISTRY_WEBHOOK_SECRET = SECRET
 })
@@ -114,5 +130,98 @@ describe("POST /api/registry/events body size limits", () => {
     )
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ ok: true })
+    expect(mocks.invalidateCatalog).not.toHaveBeenCalled()
+    expect(mocks.invalidatePopular).not.toHaveBeenCalled()
+  })
+
+  it("invalidates catalog and popular caches on manifest push webhooks", async () => {
+    mocks.withImageResource.mockResolvedValueOnce(undefined)
+    const response = await POST(
+      new Request("http://localhost/api/registry/events", {
+        method: "POST",
+        headers: { authorization: `Bearer ${SECRET}` },
+        body: JSON.stringify({
+          events: [
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              action: "push",
+              timestamp: new Date().toISOString(),
+              target: {
+                repository: "team/app",
+                tag: "latest",
+                digest: `sha256:${"a".repeat(64)}`,
+                mediaType: "application/vnd.oci.image.manifest.v1+json",
+              },
+            },
+          ],
+        }),
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(mocks.invalidateCatalog).toHaveBeenCalledWith("team/app")
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+  })
+
+  it("invalidates the popular cache on pull webhooks without clearing catalog tags", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/registry/events", {
+        method: "POST",
+        headers: { authorization: `Bearer ${SECRET}` },
+        body: JSON.stringify({
+          events: [
+            {
+              id: "22222222-2222-4222-8222-222222222222",
+              action: "pull",
+              timestamp: new Date().toISOString(),
+              request: { method: "GET", useragent: "Docker/test" },
+              target: {
+                repository: "team/app",
+                tag: "latest",
+                digest: `sha256:${"b".repeat(64)}`,
+                mediaType: "application/vnd.oci.image.manifest.v1+json",
+              },
+            },
+          ],
+        }),
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(mocks.recordPull).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidateCatalog).not.toHaveBeenCalled()
+  })
+
+  it("invalidates catalog and popular caches on external CLI delete webhooks even without mediaType", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/registry/events", {
+        method: "POST",
+        headers: { authorization: `Bearer ${SECRET}` },
+        body: JSON.stringify({
+          events: [
+            {
+              id: "33333333-3333-4333-8333-333333333333",
+              action: "delete",
+              timestamp: new Date().toISOString(),
+              target: {
+                repository: "team/app",
+                digest: `sha256:${"c".repeat(64)}`,
+              },
+            },
+            {
+              id: "44444444-4444-4444-8444-444444444444",
+              action: "delete",
+              timestamp: new Date().toISOString(),
+              target: {
+                repository: "../invalid",
+              },
+            },
+          ],
+        }),
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(mocks.invalidateCatalog).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidateCatalog).toHaveBeenCalledWith("team/app")
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
   })
 })

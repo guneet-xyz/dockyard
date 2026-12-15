@@ -62,6 +62,7 @@ function ProjectSettings({ project }: { project: Project }) {
       client.invalidateQueries({ queryKey: ["projects"] })
       client.invalidateQueries({ queryKey: ["repositories"] })
       client.invalidateQueries({ queryKey: ["repository"] })
+      client.invalidateQueries({ queryKey: ["popular"] })
       toast.success("Project settings saved.")
     },
     onError: (error) => toast.error(error.message),

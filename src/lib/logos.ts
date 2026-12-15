@@ -19,6 +19,7 @@ import {
   type LogoKind,
 } from "./logo-constants"
 import { canRead, canWrite } from "./permissions"
+import { invalidatePopularCache } from "./popular"
 import { projectMetadata, readableProject } from "./projects"
 import { repositoryExists, repositoryMetadata } from "./registry"
 import { withImageResource, withProjectResource } from "./resource-locks"
@@ -175,7 +176,10 @@ export async function changeLogo(
     })
     return { ok: true, logoUrl: logo ? logoUrl(kind, name, logo.digest) : null }
   }
-  return kind === "project"
-    ? withProjectResource(name, change)
-    : withImageResource(name, change)
+  const result =
+    kind === "project"
+      ? await withProjectResource(name, change)
+      : await withImageResource(name, change)
+  invalidatePopularCache()
+  return result
 }

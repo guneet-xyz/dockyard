@@ -1757,6 +1757,24 @@ async function main() {
     2,
   )
   assertions++
+  const popularOverview = await check(
+    await browser("/api/popular"),
+    200,
+    "Popular overview serves cached public ranking without private leaks",
+  )
+  const popularPull = popularOverview.images.find(
+    (image: { name: string }) => image.name === pullImage,
+  )
+  assert.ok(popularPull)
+  assert.equal(popularPull.pullCount, 2)
+  assert.equal(popularPull.tagCount, 2)
+  assert.ok(
+    !popularOverview.images.some(
+      (image: { name: string }) =>
+        image.name === privateRepo || image.name === `${protectedProject}/web`,
+    ),
+  )
+  assertions += 4
   if (process.env.REGISTRY_WEBHOOK_SECRET) {
     const pullEvent = {
       id: randomUUID(),
@@ -2003,6 +2021,17 @@ async function main() {
       404,
       "Private pull counts are not disclosed to guests",
     )
+    const popularAfterPrivate = await check(
+      await browser("/api/popular"),
+      200,
+      "Popular cache invalidates immediately when an image becomes private",
+    )
+    assert.ok(
+      !popularAfterPrivate.images.some(
+        (image: { name: string }) => image.name === pullImage,
+      ),
+    )
+    assertions++
     await check(
       await browser(
         `/api/repositories/${pullImage}`,

@@ -55,7 +55,7 @@ export function DeleteResourceDialog({
       )
       client.removeQueries({ queryKey: ["repository"] })
       client.removeQueries({ queryKey: ["project"] })
-      for (const key of ["repositories", "projects", "activity"])
+      for (const key of ["repositories", "projects", "popular", "activity"])
         void client.invalidateQueries({ queryKey: [key] })
       toast.success(
         kind === "project"

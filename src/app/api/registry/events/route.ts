@@ -8,11 +8,13 @@ import { auditEvents, projects, repositories } from "@/lib/db/schema"
 import { apiError, HttpError, readBodyText } from "@/lib/http"
 import { repositoryIdentity } from "@/lib/image-names"
 import { validRepositoryName } from "@/lib/permissions"
+import { invalidatePopularCache } from "@/lib/popular"
 import {
   pruneRecentPulls,
   recordPull,
   retractPublishingLookup,
 } from "@/lib/pull-counts"
+import { invalidateRegistryCatalogCache } from "@/lib/registry"
 import { registryEventSchema } from "@/lib/registry-events"
 import { withImageResource } from "@/lib/resource-locks"
 
@@ -45,6 +47,13 @@ export async function POST(request: Request) {
         continue
       }
       const name = event.target.repository
+      if (event.action === "delete") {
+        if (name && validRepositoryName(name)) {
+          invalidateRegistryCatalogCache(name)
+          invalidatePopularCache()
+        }
+        continue
+      }
       const type = event.target.mediaType ?? ""
       if (
         event.action !== "push" ||
@@ -100,8 +109,13 @@ export async function POST(request: Request) {
             },
           })
       })
+      invalidateRegistryCatalogCache(name)
+      invalidatePopularCache()
     }
-    if (pulls) await pruneRecentPulls()
+    if (pulls) {
+      await pruneRecentPulls()
+      invalidatePopularCache()
+    }
     return NextResponse.json({ ok: true })
   } catch (error) {
     return apiError(error)
