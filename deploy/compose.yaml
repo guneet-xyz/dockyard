@@ -6,6 +6,8 @@ services:
     pull_policy: missing
     volumes:
       - registry_certs:/certs
+      - registry_public_certs:/public-certs
+      - registry_data:/var/lib/registry
     restart: "no"
 
   postgres:
@@ -37,6 +39,7 @@ services:
 
   registry:
     image: registry:3.1.2
+    user: "1001:1001"
     depends_on:
       init:
         condition: service_completed_successfully
@@ -49,7 +52,7 @@ services:
         [{"name":"dockyard","url":"http://web:3000/api/registry/events","timeout":"5s","threshold":5,"backoff":"5s","headers":{"Authorization":["Bearer ${REGISTRY_WEBHOOK_SECRET:?Set REGISTRY_WEBHOOK_SECRET in .env}"]},"ignore":{"mediaTypes":["application/octet-stream"]}}]
     volumes:
       - registry_data:/var/lib/registry
-      - registry_certs:/certs:ro
+      - registry_public_certs:/certs:ro
       - ./registry.yml:/etc/distribution/config.yml:ro
     healthcheck:
       test:
@@ -129,3 +132,4 @@ volumes:
   postgres_data:
   registry_data:
   registry_certs:
+  registry_public_certs:

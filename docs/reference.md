@@ -16,7 +16,7 @@ For step-by-step deployment recipes, see [build setup](deployment/build.md), [tw
 - Docker Registry V2 token authentication with short-lived RSA-signed JWTs.
 - PostgreSQL + Drizzle, checked-in migrations, and a dedicated migration/bootstrap job before web startup.
 - One Caddy ingress endpoint for the UI and Docker Registry API, with streaming proxying and optional HTTPS.
-- Persistent Compose volumes, health checks, and non-root web/migration containers.
+- Persistent Compose volumes, health checks, and non-root web, migration, and registry containers.
 - pnpm and Prettier with `semi: false`.
 
 ## Start with Docker Compose
@@ -107,14 +107,14 @@ Inspect generated configuration without running a server using `docker run --rm 
 
 One multi-stage `Dockerfile` builds four Dockyard images through `compose.build.yaml`. `DOCKYARD_IMAGE_PREFIX` defaults to `cr.guneet.dev/dockyard` and applies to every Dockyard service; the short image names below also work with `DOCKYARD_IMAGE_PREFIX=dockyard`. `DOCKYARD_IMAGE_TAG` defaults to `local` for source builds; choose an available published tag when using prebuilt images:
 
-| Image                    | Compose service | Responsibility                                                                                          |
-| ------------------------ | --------------- | ------------------------------------------------------------------------------------------------------- |
-| `dockyard/init:local`    | `init`          | Generate missing registry signing material and set volume permissions; exit successfully.               |
-| `dockyard/migrate:local` | `migrate`       | Wait for PostgreSQL, apply Drizzle migrations, and create the first admin if needed; exit successfully. |
-| `dockyard/web:local`     | `web`           | Serve the Next.js UI, API, and token endpoint. Does not run migrations.                                 |
-| `dockyard/ingress:local` | `ingress`       | Generate Caddy configuration from URLs, then proxy web and registry traffic on one public origin.       |
+| Image                    | Compose service | Responsibility                                                                                                                                |
+| ------------------------ | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dockyard/init:local`    | `init`          | Generate missing registry signing material, sync the public verifier certificate, and prepare registry volume permissions; exit successfully. |
+| `dockyard/migrate:local` | `migrate`       | Wait for PostgreSQL, apply Drizzle migrations, and create the first admin if needed; exit successfully.                                       |
+| `dockyard/web:local`     | `web`           | Serve the Next.js UI, API, and token endpoint. Does not run migrations.                                                                       |
+| `dockyard/ingress:local` | `ingress`       | Generate Caddy configuration from URLs, then proxy web and registry traffic on one public origin.                                             |
 
-`init` and `migrate` are independent one-off jobs. `Exited (0)` is their normal state, not a failure. The migration image builds without compiling Next.js and has no signing-key volume. Bootstrap admin credentials are passed only to `migrate`, not to `web`.
+`init` and `migrate` are independent one-off jobs. `Exited (0)` is their normal state, not a failure. `init` keeps the private signing key in `registry_certs` (mounted read-only only into `web`), copies only the public `token.crt` into the separate `registry_public_certs` volume (mounted read-only into the non-root `registry` container), and ensures `registry_data` is owned by UID/GID `1001:1001` without re-traversing already-migrated storage on subsequent restarts. The migration image builds without compiling Next.js and has no signing-key volume. Bootstrap admin credentials are passed only to `migrate`, not to `web`.
 
 ```text
 init ───────────────────────► registry
@@ -141,7 +141,7 @@ docker build --target web -t dockyard/web:local .
 docker build --target ingress -t dockyard/ingress:local .
 ```
 
-**Upgrading from previous deployments:** keep your existing root `.env` and secrets, set `APP_URL` to the shared public origin, and use `docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.build.yaml up --build --remove-orphans -d` for source builds. This replaces direct web/registry port publishing with ingress and removes obsolete `app`, `certificates`, or standalone `caddy` containers. Database, registry, and signing-key volume names are unchanged. The ingress Caddyfile bind mounts and `caddy_config` mount are gone; generated configuration is ephemeral, and old unused Caddy volumes are not deleted automatically. Docker clients should log in to the new shared hostname/port. `REGISTRY_PORT`, `REGISTRY_BIND_ADDRESS`, `APP_PORT`, `APP_BIND_ADDRESS`, `UI_DOMAIN`, `REGISTRY_DOMAIN`, and `DOCKYARD_DOMAIN` are no longer used. Compose derives the public registry host from `APP_URL`; the old `REGISTRY_PUBLIC_HOST` setting is not passed to `web`. Configure HTTPS through your deployment as described below. Do not regenerate secrets or pass `-v` to `down`.
+**Upgrading from previous deployments:** keep your existing root `.env` and secrets, set `APP_URL` to the shared public origin, and use `docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.build.yaml up --build --remove-orphans -d` for source builds. This replaces direct web/registry port publishing with ingress and removes obsolete `app`, `certificates`, or standalone `caddy` containers. Database (`postgres_data`), registry (`registry_data`), and private signing-key (`registry_certs`) volume names are unchanged. On upgrade, `init` preserves existing `token.key` and `token.crt` in `registry_certs`, populates the separate `registry_public_certs` volume with only `token.crt`, and migrates `registry_data` ownership to UID/GID `1001:1001` for the non-root `registry` container. The ingress Caddyfile bind mounts and `caddy_config` mount are gone; generated configuration is ephemeral, and old unused Caddy volumes are not deleted automatically. Docker clients should log in to the new shared hostname/port. `REGISTRY_PORT`, `REGISTRY_BIND_ADDRESS`, `APP_PORT`, `APP_BIND_ADDRESS`, `UI_DOMAIN`, `REGISTRY_DOMAIN`, and `DOCKYARD_DOMAIN` are no longer used. Compose derives the public registry host from `APP_URL`; the old `REGISTRY_PUBLIC_HOST` setting is not passed to `web`. Configure HTTPS through your deployment as described below. Do not regenerate secrets or pass `-v` to `down`.
 
 ### Push your first image
 
@@ -185,7 +185,7 @@ For CI/CD, use [automation keys](automation-keys.md) rather than an account pass
 - Session cookies are HttpOnly, SameSite=Lax, and Secure when `APP_URL` uses HTTPS. Sessions last 7 days; their hashes are stored in PostgreSQL.
 - Mutating browser endpoints require an exact `Origin` match with `APP_URL`.
 - Failed credential attempts are throttled per username in PostgreSQL (20 attempts per 15 minutes); successful authentication resets the counter. Apply IP-level rate limits at the reverse proxy for internet deployments as well.
-- Registry tokens use RS256 with an X.509 chain trusted by Distribution. The private signing key is never served to clients and is mounted read-only into the app.
+- Registry tokens use RS256 with an X.509 chain trusted by Distribution. The private signing key is kept in `registry_certs` (mounted read-only only into `web`) and never served to clients; the non-root `registry` container (`1001:1001`) mounts only the separate `registry_public_certs` volume containing `token.crt`.
 - Registry notifications use a separate shared secret, timing-safe checks, and event-ID deduplication. Audit history records UI administration, logins, UI image deletion, and CLI manifest pushes; it does not record every pull/blob operation or direct CLI deletions.
 - Self-disabling/self-demotion is blocked, and admin updates are serialized to protect the last active administrator.
 
@@ -208,13 +208,13 @@ The standalone `dockyard/ingress` image still supports managed HTTPS: set `INGRE
 
 ## Persistence and maintenance
 
-Compose creates volumes for PostgreSQL, registry blobs, and signing certificates. `docker compose --env-file .env -f deploy/compose.yaml down` preserves them. **Do not use `down -v` unless you intend to permanently delete all data.**
+Compose creates volumes for PostgreSQL (`postgres_data`), registry blobs (`registry_data`), private signing material (`registry_certs`), and the derived public verifier certificate (`registry_public_certs`). `docker compose --env-file .env -f deploy/compose.yaml down` preserves them. **Do not use `down -v` unless you intend to permanently delete all data.**
 
-- Back up PostgreSQL with `pg_dump` and back up the registry data and signing certificate volumes. Restore them as a consistent set.
+- Back up PostgreSQL with `pg_dump` and back up the `registry_data` and `registry_certs` volumes. Restore them as a consistent set (`init` resyncs `registry_public_certs` from `registry_certs` automatically).
 - The `migrate` job runs before `web` starts and uses a PostgreSQL advisory lock to coordinate migrations/bootstrap. The web image contains neither the migration bundle nor the SQL migration directory.
 - Deleting a manifest removes **all tags pointing to the same digest**. Blob files are not immediately freed.
-- Run Distribution garbage collection only during a maintenance window with **all registry writes stopped**. See the [official garbage collection guidance](https://distribution.github.io/distribution/about/garbage-collection/). Never run GC alongside active pushes.
-- Generated signing certificates are valid for 10 years. Plan certificate/key rotation before expiry and restart the app and registry together; existing tokens may become invalid. Do not delete the signing volume casually.
+- Run Distribution garbage collection only during a maintenance window with **all registry writes stopped**, running as `1001:1001` (matching the non-root `registry` container). See the [official garbage collection guidance](https://distribution.github.io/distribution/about/garbage-collection/). Never run GC alongside active pushes.
+- Generated signing certificates are valid for 10 years. Plan certificate/key rotation before expiry and restart `init`, `web`, and `registry` together so `registry_public_certs` stays in sync; existing tokens may become invalid. Do not delete the signing volume casually.
 
 ### Version and update check
 
