@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.2](https://github.com/guneet-xyz/dockyard/compare/v0.4.1...v0.4.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **security:** add IP login throttling, trusted proxy support, and cleanup ([#34](https://github.com/guneet-xyz/dockyard/issues/34)) ([7d8515e](https://github.com/guneet-xyz/dockyard/commit/7d8515e7ceae224a8b4c5f30798c1448fd1848c1))
+* **security:** enforce streaming request body byte limits ([#30](https://github.com/guneet-xyz/dockyard/issues/30)) ([4cf4f1e](https://github.com/guneet-xyz/dockyard/commit/4cf4f1e198f58dffff2799cc2e78bb94c505220c))
+* **security:** isolate JWT signing key from non-root registry ([#31](https://github.com/guneet-xyz/dockyard/issues/31)) ([492f0cd](https://github.com/guneet-xyz/dockyard/commit/492f0cd8489d7d1e0a76ee3c278c414dddc9f653))
+
+
+### Performance Improvements
+
+* cache registry catalog summaries, popular overview, and service JWTs ([#33](https://github.com/guneet-xyz/dockyard/issues/33)) ([573d17c](https://github.com/guneet-xyz/dockyard/commit/573d17c6743db8e3f26e5b3f6765d1c3f8af1c3e))
+* move Distribution HTTP calls outside PostgreSQL transactions and advisory locks ([#36](https://github.com/guneet-xyz/dockyard/issues/36)) ([4941e4d](https://github.com/guneet-xyz/dockyard/commit/4941e4dd53d35e5060bf3ae0a212b4d992ba79dd))
+* prune expired registry pull event receipts with received_at index ([#35](https://github.com/guneet-xyz/dockyard/issues/35)) ([81e7396](https://github.com/guneet-xyz/dockyard/commit/81e73963d765441ed21bb7e5a6cd54608e973eb4))
+
 ## [0.4.1](https://github.com/guneet-xyz/dockyard/compare/v0.4.0...v0.4.1) (2026-12-10)
 
 
