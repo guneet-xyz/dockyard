@@ -1,3 +1,4 @@
+import { PgDialect } from "drizzle-orm/pg-core"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -5,7 +6,16 @@ import {
   registryPullEvents,
   registryPullWindows,
 } from "@/lib/db/schema"
-import { recordPull, retractPublishingLookup } from "@/lib/pull-counts"
+import {
+  pruneRecentPulls,
+  pruneRecentPullsIfDue,
+  PULL_EVENT_RETENTION_MS,
+  PULL_PRUNE_INTERVAL_MS,
+  PULL_WINDOW_RETENTION_MS,
+  recordPull,
+  resetPullPruneTimer,
+  retractPublishingLookup,
+} from "@/lib/pull-counts"
 import {
   countablePull,
   INTERNAL_REGISTRY_USER_AGENT,
@@ -444,5 +454,142 @@ describe("publication lookups", () => {
     })
     expect(untagged.calls.deleted).toHaveLength(0)
     expect(anonymous.calls.deleted).toHaveLength(0)
+  })
+})
+
+describe("pull tracking retention pruning", () => {
+  const dialect = new PgDialect()
+
+  function fakePruneConnection(options?: { failOnTable?: unknown }) {
+    const now = new Date("2026-10-04T12:00:00.000Z")
+    const windows = new Map<string, Date>([
+      [
+        "expired-window",
+        new Date(now.getTime() - PULL_WINDOW_RETENTION_MS - 1),
+      ],
+      ["boundary-window", new Date(now.getTime() - PULL_WINDOW_RETENTION_MS)],
+      [
+        "recent-window",
+        new Date(now.getTime() - PULL_WINDOW_RETENTION_MS + 1000),
+      ],
+    ])
+    const events = new Map<string, Date>([
+      [
+        "expired-receipt",
+        new Date(now.getTime() - PULL_EVENT_RETENTION_MS - 1),
+      ],
+      ["boundary-receipt", new Date(now.getTime() - PULL_EVENT_RETENTION_MS)],
+      [
+        "within-72h-receipt",
+        new Date(now.getTime() - PULL_EVENT_RETENTION_MS + 60_000),
+      ],
+      ["fresh-receipt", new Date(now.getTime() - 1000)],
+    ])
+    const queries: Array<{ table: unknown; sql: string; params: unknown[] }> =
+      []
+    let failOnTable = options?.failOnTable
+
+    const connection = {
+      delete: (table: unknown) => ({
+        where: async (condition: unknown) => {
+          const query = dialect.sqlToQuery(condition as never)
+          queries.push({ table, ...query })
+          if (failOnTable && table === failOnTable) {
+            failOnTable = undefined
+            throw new Error("transient prune failure")
+          }
+          const cutoff = new Date(query.params[0] as string | Date)
+          if (table === registryPullWindows) {
+            expect(query.sql).toContain('"counted_at" <')
+            for (const [key, countedAt] of windows.entries()) {
+              if (countedAt.getTime() < cutoff.getTime()) windows.delete(key)
+            }
+            return
+          }
+          if (table === registryPullEvents) {
+            expect(query.sql).toContain('"received_at" <')
+            for (const [id, receivedAt] of events.entries()) {
+              if (receivedAt.getTime() < cutoff.getTime()) events.delete(id)
+            }
+            return
+          }
+          throw new Error("Unexpected table")
+        },
+      }),
+    }
+
+    return {
+      now,
+      windows,
+      events,
+      queries,
+      connection: connection as never,
+    }
+  }
+
+  beforeEach(() => {
+    resetPullPruneTimer()
+  })
+
+  it("prunes expired windows and receipts beyond 72h while keeping active rows", async () => {
+    const { now, windows, events, queries, connection } = fakePruneConnection()
+
+    await pruneRecentPulls(connection, now)
+
+    expect(queries).toHaveLength(2)
+    expect(queries[0].table).toBe(registryPullWindows)
+    expect(new Date(queries[0].params[0] as string | Date)).toEqual(
+      new Date(now.getTime() - PULL_WINDOW_RETENTION_MS),
+    )
+    expect(queries[1].table).toBe(registryPullEvents)
+    expect(new Date(queries[1].params[0] as string | Date)).toEqual(
+      new Date(now.getTime() - PULL_EVENT_RETENTION_MS),
+    )
+
+    expect(windows.has("expired-window")).toBe(false)
+    expect(windows.has("boundary-window")).toBe(true)
+    expect(windows.has("recent-window")).toBe(true)
+
+    expect(events.has("expired-receipt")).toBe(false)
+    expect(events.has("boundary-receipt")).toBe(true)
+    expect(events.has("within-72h-receipt")).toBe(true)
+    expect(events.has("fresh-receipt")).toBe(true)
+  })
+
+  it("throttles opportunistic pruning and retries after transient errors", async () => {
+    const { now, events, queries, connection } = fakePruneConnection()
+
+    // First call runs immediately.
+    expect(await pruneRecentPullsIfDue(connection, now)).toBe(true)
+    expect(queries).toHaveLength(2)
+    expect(events.has("expired-receipt")).toBe(false)
+
+    // Subsequent call before the interval elapses is skipped.
+    const beforeDue = new Date(now.getTime() + PULL_PRUNE_INTERVAL_MS - 1)
+    expect(await pruneRecentPullsIfDue(connection, beforeDue)).toBe(false)
+    expect(queries).toHaveLength(2)
+
+    // Once the interval elapses, pruning runs again.
+    const due = new Date(now.getTime() + PULL_PRUNE_INTERVAL_MS)
+    expect(await pruneRecentPullsIfDue(connection, due)).toBe(true)
+    expect(queries).toHaveLength(4)
+
+    // A transient error is logged without throwing and resets the timer so the next call retries.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const failing = fakePruneConnection({ failOnTable: registryPullEvents })
+    const afterDue = new Date(due.getTime() + PULL_PRUNE_INTERVAL_MS)
+    expect(await pruneRecentPullsIfDue(failing.connection, afterDue)).toBe(
+      false,
+    )
+    expect(warnSpy).toHaveBeenCalledWith(
+      "Failed to prune expired pull tracking rows:",
+      expect.any(Error),
+    )
+    expect(failing.events.has("expired-receipt")).toBe(true)
+
+    // Immediate retry succeeds because the timer was reset on error.
+    expect(await pruneRecentPullsIfDue(failing.connection, afterDue)).toBe(true)
+    expect(failing.events.has("expired-receipt")).toBe(false)
+    warnSpy.mockRestore()
   })
 })

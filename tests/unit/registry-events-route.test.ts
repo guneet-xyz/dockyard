@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
-  pruneRecentPulls: vi.fn(),
+  pruneRecentPullsIfDue: vi.fn(),
   recordPull: vi.fn(),
   retractPublishingLookup: vi.fn(),
   withImageResource: vi.fn(),
@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/pull-counts", () => ({
-  pruneRecentPulls: mocks.pruneRecentPulls,
+  pruneRecentPullsIfDue: mocks.pruneRecentPullsIfDue,
   recordPull: mocks.recordPull,
   retractPublishingLookup: mocks.retractPublishingLookup,
 }))
@@ -187,8 +187,47 @@ describe("POST /api/registry/events body size limits", () => {
     )
     expect(response.status).toBe(200)
     expect(mocks.recordPull).toHaveBeenCalledTimes(1)
+    expect(mocks.pruneRecentPullsIfDue).toHaveBeenCalledTimes(1)
     expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
     expect(mocks.invalidateCatalog).not.toHaveBeenCalled()
+  })
+
+  it("still returns 200 and invalidates the popular cache when pull pruning fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+    mocks.pruneRecentPullsIfDue.mockRejectedValueOnce(
+      new Error("transient cleanup error"),
+    )
+    const response = await POST(
+      new Request("http://localhost/api/registry/events", {
+        method: "POST",
+        headers: { authorization: `Bearer ${SECRET}` },
+        body: JSON.stringify({
+          events: [
+            {
+              id: "55555555-5555-4555-8555-555555555555",
+              action: "pull",
+              timestamp: new Date().toISOString(),
+              request: { method: "GET", useragent: "Docker/test" },
+              target: {
+                repository: "team/app",
+                tag: "latest",
+                digest: `sha256:${"d".repeat(64)}`,
+                mediaType: "application/vnd.oci.image.manifest.v1+json",
+              },
+            },
+          ],
+        }),
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ ok: true })
+    expect(mocks.recordPull).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalledWith(
+      "Failed to prune expired pull tracking rows:",
+      expect.any(Error),
+    )
+    warnSpy.mockRestore()
   })
 
   it("invalidates catalog and popular caches on external CLI delete webhooks even without mediaType", async () => {

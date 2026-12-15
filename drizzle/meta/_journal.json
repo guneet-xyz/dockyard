@@ -64,6 +64,13 @@
       "when": 1797308598820,
       "tag": "0008_chemical_mauler",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797311081879,
+      "tag": "0009_pretty_wasp",
+      "breakpoints": true
     }
   ]
 }
