@@ -1,3 +1,4 @@
+import { PgDialect } from "drizzle-orm/pg-core"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { DatabaseExecutor } from "@/lib/db"
@@ -15,6 +16,8 @@ import {
   deleteTaggedManifests,
 } from "@/lib/resource-deletion"
 import type { SessionUser } from "@/lib/types"
+
+const dialect = new PgDialect()
 
 const mocks = vi.hoisted(() => ({
   txActive: false,
@@ -79,6 +82,37 @@ type FakeRepoRow = {
   updatedAt: Date
 }
 
+function toTimestamp(value: unknown): number | null {
+  if (value instanceof Date) return value.getTime()
+  if (typeof value === "string") return new Date(value).getTime()
+  return null
+}
+
+function matchesCondition(
+  row: { name: string; deletingAt: Date | null },
+  condition: unknown,
+) {
+  const { sql, params } = dialect.sqlToQuery(condition as never)
+  let paramIdx = 0
+  if (sql.includes('"name" =')) {
+    const expectedName = params[paramIdx++]
+    if (row.name !== expectedName) return false
+  }
+  if (sql.includes('"deleting_at" is not null')) {
+    if (!row.deletingAt) return false
+  }
+  if (sql.includes('"deleting_at" =')) {
+    const expectedTime = toTimestamp(params[paramIdx++])
+    if (
+      !row.deletingAt ||
+      expectedTime === null ||
+      row.deletingAt.getTime() !== expectedTime
+    )
+      return false
+  }
+  return true
+}
+
 function createFakeStore(initial?: {
   projects?: FakeProjectRow[]
   repositories?: FakeRepoRow[]
@@ -95,25 +129,23 @@ function createFakeStore(initial?: {
   const makeTx = () => ({
     execute: vi.fn().mockResolvedValue([]),
     select: () => ({
-      from: (table: unknown) => ({
-        where: () => {
-          if (table === projects) {
-            const rows = [...projectMap.values()]
-            return Object.assign(Promise.resolve(rows), {
-              limit: async () => rows.slice(0, 1),
+      from: (table: unknown) => {
+        const allRows = () => {
+          if (table === projects) return [...projectMap.values()]
+          if (table === repositories) return [...repoMap.values()]
+          return []
+        }
+        return Object.assign(Promise.resolve(allRows()), {
+          where: (condition: unknown) => {
+            const matched = allRows().filter((row) =>
+              matchesCondition(row, condition),
+            )
+            return Object.assign(Promise.resolve(matched), {
+              limit: async (n: number) => matched.slice(0, n),
             })
-          }
-          if (table === repositories) {
-            const rows = [...repoMap.values()].filter((r) => r.deletingAt)
-            return Object.assign(Promise.resolve(rows), {
-              limit: async () => [...repoMap.values()].slice(0, 1),
-            })
-          }
-          return Object.assign(Promise.resolve([]), {
-            limit: async () => [],
-          })
-        },
-      }),
+          },
+        })
+      },
     }),
     insert: (table: unknown) => ({
       values: (values: Record<string, unknown>) => {
@@ -165,11 +197,16 @@ function createFakeStore(initial?: {
     }),
     update: (table: unknown) => ({
       set: (values: Record<string, unknown>) => ({
-        where: async () => {
-          if (table === projects) {
-            for (const row of projectMap.values()) Object.assign(row, values)
-          } else if (table === repositories) {
-            for (const row of repoMap.values()) Object.assign(row, values)
+        where: async (condition: unknown) => {
+          const map =
+            table === projects
+              ? projectMap
+              : table === repositories
+                ? repoMap
+                : null
+          if (!map) return
+          for (const row of map.values()) {
+            if (matchesCondition(row, condition)) Object.assign(row, values)
           }
         },
       }),
@@ -476,6 +513,55 @@ describe("two-phase non-blocking deletion", () => {
     expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
   })
 
+  it("retires child repository rows inserted by delayed webhooks during deleteProject Phase 2", async () => {
+    const { projectMap, repoMap } = createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "Private project",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+      repositories: [
+        {
+          name: "team-other/safe",
+          description: "Sibling",
+          visibility: "public",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+    })
+    let listCall = 0
+    mocks.listRepositories.mockImplementation(async () => {
+      listCall++
+      if (listCall === 2) {
+        // Simulate a delayed push webhook inserting a child row right before Phase 3.
+        repoMap.set("team/delayed-webhook", {
+          name: "team/delayed-webhook",
+          description: "",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(),
+        })
+      }
+      return []
+    })
+
+    const result = await deleteProject("team", actor)
+    expect(result).toEqual({ ok: true, deletedImages: 1, deletedManifests: 0 })
+    expect(projectMap.get("team")?.deletedAt).toBeInstanceOf(Date)
+    expect(repoMap.get("team/delayed-webhook")?.deletedAt).toBeInstanceOf(Date)
+    expect(repoMap.get("team/delayed-webhook")?.deletingAt).toBeNull()
+    // Prefix-sharing neighbor must never be retired.
+    expect(repoMap.get("team-other/safe")?.deletedAt).toBeNull()
+  })
+
   it("retains private project/image metadata, clears deletingAt, and audits on a partial project failure", async () => {
     const { projectMap, audits } = createFakeStore({
       projects: [
@@ -685,4 +771,167 @@ describe("two-phase non-blocking deletion", () => {
     expect(repoMap.get("other/api")?.deletedAt).toBeInstanceOf(Date)
     expect(repoMap.get("other/api")?.deletingAt).toBeNull()
   })
+})
+
+describe("strict Phase 3 lease ownership and handoff protection", () => {
+  it.each([
+    "reclaimed-by-active-worker-b",
+    "worker-b-failed-and-cleared-lease",
+    "worker-b-completed-and-recreated",
+  ] as const)(
+    "deleteProject refuses Phase 3 with 409 and preserves DB state when %s",
+    async (scenario) => {
+      const { projectMap, deletedLogos, audits } = createFakeStore({
+        projects: [
+          {
+            name: "team",
+            description: "Original",
+            visibility: "private",
+            deletedAt: null,
+            deletingAt: null,
+            updatedAt: new Date(0),
+          },
+        ],
+      })
+      const workerBLease = new Date(Date.now() + 60_000)
+      mocks.listRepositories.mockImplementation(async () => {
+        const row = projectMap.get("team")!
+        if (scenario === "reclaimed-by-active-worker-b") {
+          row.deletingAt = workerBLease
+        } else if (scenario === "worker-b-failed-and-cleared-lease") {
+          row.deletingAt = null
+          row.deletedAt = null
+        } else if (scenario === "worker-b-completed-and-recreated") {
+          row.deletingAt = null
+          row.deletedAt = null
+          row.description = "Recreated project"
+          row.visibility = "public"
+        }
+        return []
+      })
+
+      await expect(deleteProject("team", actor)).rejects.toMatchObject({
+        status: 409,
+      })
+      expect(deletedLogos).toHaveLength(0)
+      expect(audits).toHaveLength(0)
+      const row = projectMap.get("team")!
+      expect(row.deletedAt).toBeNull()
+      if (scenario === "reclaimed-by-active-worker-b") {
+        // Worker A's cleanup must NOT clear Worker B's lease.
+        expect(row.deletingAt).toEqual(workerBLease)
+      } else if (scenario === "worker-b-failed-and-cleared-lease") {
+        expect(row.deletingAt).toBeNull()
+        expect(row.visibility).toBe("private")
+      } else {
+        expect(row.deletingAt).toBeNull()
+        expect(row.description).toBe("Recreated project")
+        expect(row.visibility).toBe("public")
+      }
+    },
+  )
+
+  it("deleteProject refuses Phase 3 with 409 if a child image acquired a new deletingAt", async () => {
+    const { projectMap, repoMap, deletedLogos } = createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+    })
+    mocks.listRepositories.mockImplementation(async () => {
+      repoMap.set("team/child", {
+        name: "team/child",
+        description: "",
+        visibility: "private",
+        deletedAt: null,
+        deletingAt: new Date(Date.now() + 1000),
+        updatedAt: new Date(),
+      })
+      return []
+    })
+
+    await expect(deleteProject("team", actor)).rejects.toMatchObject({
+      status: 409,
+    })
+    expect(deletedLogos).toHaveLength(0)
+    expect(projectMap.get("team")?.deletedAt).toBeNull()
+    expect(projectMap.get("team")?.deletingAt).toBeNull()
+  })
+
+  it.each([
+    "reclaimed-by-active-worker-b",
+    "worker-b-failed-and-cleared-lease",
+    "worker-b-completed-and-recreated",
+    "parent-project-started-deleting",
+  ] as const)(
+    "deleteImageRepository refuses Phase 3 with 409 and preserves DB state when %s",
+    async (scenario) => {
+      const { projectMap, repoMap, deletedLogos, audits } = createFakeStore({
+        projects: [
+          {
+            name: "team",
+            description: "",
+            visibility: "private",
+            deletedAt: null,
+            deletingAt: null,
+            updatedAt: new Date(0),
+          },
+        ],
+        repositories: [
+          {
+            name: "team/api",
+            description: "Original",
+            visibility: "private",
+            deletedAt: null,
+            deletingAt: null,
+            updatedAt: new Date(0),
+          },
+        ],
+      })
+      const workerBLease = new Date(Date.now() + 60_000)
+      mocks.tags.mockImplementation(async () => {
+        const repo = repoMap.get("team/api")!
+        if (scenario === "reclaimed-by-active-worker-b") {
+          repo.deletingAt = workerBLease
+        } else if (scenario === "worker-b-failed-and-cleared-lease") {
+          repo.deletingAt = null
+          repo.deletedAt = null
+        } else if (scenario === "worker-b-completed-and-recreated") {
+          repo.deletingAt = null
+          repo.deletedAt = null
+          repo.description = "Recreated image"
+        } else if (scenario === "parent-project-started-deleting") {
+          projectMap.get("team")!.deletingAt = workerBLease
+        }
+        return []
+      })
+
+      await expect(
+        deleteImageRepository("team/api", actor),
+      ).rejects.toMatchObject({ status: 409 })
+      expect(deletedLogos).toHaveLength(0)
+      expect(audits).toHaveLength(0)
+      const repo = repoMap.get("team/api")!
+      expect(repo.deletedAt).toBeNull()
+      if (scenario === "reclaimed-by-active-worker-b") {
+        // Worker A's cleanup must NOT clear Worker B's lease.
+        expect(repo.deletingAt).toEqual(workerBLease)
+      } else if (scenario === "worker-b-completed-and-recreated") {
+        expect(repo.deletingAt).toBeNull()
+        expect(repo.description).toBe("Recreated image")
+      } else if (scenario === "parent-project-started-deleting") {
+        // Worker A cleared its own image lease, leaving parent project's lease intact.
+        expect(repo.deletingAt).toBeNull()
+        expect(projectMap.get("team")?.deletingAt).toEqual(workerBLease)
+      } else {
+        expect(repo.deletingAt).toBeNull()
+      }
+    },
+  )
 })

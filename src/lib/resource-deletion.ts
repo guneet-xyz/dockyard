@@ -228,13 +228,25 @@ export async function deleteImageRepository(name: string, actor: SessionUser) {
     // Phase 3: retire metadata and remove logos in a short locked transaction.
     const activeLease = leaseAt
     const result = await withImageResource(name, async (tx) => {
+      const [row] = await tx
+        .select({ deletingAt: repositories.deletingAt })
+        .from(repositories)
+        .where(eq(repositories.name, name))
+        .limit(1)
       const current = await repositoryMetadata(name, tx)
+      const projectName = repositoryIdentity(name).projectName
+      const parentProject = projectName
+        ? await projectMetadata(projectName, tx)
+        : undefined
       if (
-        current.deletingAt &&
-        current.deletingAt.getTime() !== activeLease.getTime() &&
-        isDeletionActive(current.deletingAt)
+        row?.deletingAt?.getTime() !== activeLease.getTime() ||
+        current.deletingAt?.getTime() !== activeLease.getTime() ||
+        parentProject?.deletingAt != null
       )
-        throw new HttpError(409, "A newer deletion is currently in progress.")
+        throw new HttpError(
+          409,
+          "Deletion lease was lost to another operation. Retry deletion.",
+        )
       await retireImage(tx, name, new Date())
       await tx.insert(auditEvents).values({
         actor: actor.username,
@@ -346,36 +358,56 @@ export async function deleteProject(name: string, actor: SessionUser) {
 
     // Phase 3: retire project, child images, and logos in a short locked transaction.
     const activeLease = leaseAt
-    const imageNames = [
-      ...new Set([
-        ...images.map((image) => image.name),
-        ...remaining.map((image) => image.name),
-      ]),
-    ]
     const result = await withProjectResource(name, async (tx) => {
+      const now = new Date()
       const metadata = await projectMetadata(name, tx)
-      if (
-        metadata?.deletingAt &&
-        metadata.deletingAt.getTime() !== activeLease.getTime() &&
-        isDeletionActive(metadata.deletingAt)
+      if (metadata?.deletingAt?.getTime() !== activeLease.getTime())
+        throw new HttpError(
+          409,
+          "Deletion lease was lost to another operation. Retry deletion.",
+        )
+      const dbRepos = await tx
+        .select({
+          name: repositories.name,
+          deletingAt: repositories.deletingAt,
+        })
+        .from(repositories)
+      const projectDbRepos = dbRepos.filter(
+        (row) => repositoryIdentity(row.name).projectName === name,
       )
-        throw new HttpError(409, "A newer deletion is currently in progress.")
-      const deletedAt = new Date()
-      for (const imageName of imageNames)
-        await retireImage(tx, imageName, deletedAt)
+      if (
+        projectDbRepos.some(
+          (row) =>
+            row.deletingAt != null &&
+            (isDeletionActive(row.deletingAt, now) ||
+              row.deletingAt.getTime() >= activeLease.getTime()),
+        )
+      )
+        throw new HttpError(
+          409,
+          "An image in this project is currently being deleted.",
+        )
+      const imageNames = [
+        ...new Set([
+          ...images.map((image) => image.name),
+          ...remaining.map((image) => image.name),
+          ...projectDbRepos.map((row) => row.name),
+        ]),
+      ]
+      for (const imageName of imageNames) await retireImage(tx, imageName, now)
       await tx
         .insert(projects)
         .values({
           name,
-          description: metadata?.description ?? "",
-          visibility: metadata?.visibility ?? config.defaultVisibility,
-          deletedAt,
+          description: metadata.description,
+          visibility: metadata.visibility,
+          deletedAt: now,
           deletingAt: null,
-          updatedAt: deletedAt,
+          updatedAt: now,
         })
         .onConflictDoUpdate({
           target: projects.name,
-          set: { deletedAt, deletingAt: null, updatedAt: deletedAt },
+          set: { deletedAt: now, deletingAt: null, updatedAt: now },
         })
       await tx
         .delete(resourceLogos)
