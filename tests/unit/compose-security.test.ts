@@ -7,6 +7,7 @@ import {
   readFile,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -289,5 +290,151 @@ describe("init-certs.sh public certificate sync and volume ownership", () => {
     expect(await readFile(join(certsDir, "token.key"), "utf8")).toBe(
       "EXISTING-KEY\n",
     )
+  })
+
+  it("refuses to run when PUBLIC_CERTS_DIR is a symlink pointing to CERTS_DIR without deleting token.key", async () => {
+    const workspace = await createTempDir("init-symlink-dir")
+    const certsDir = join(workspace, "certs")
+    const publicCertsDir = join(workspace, "public-certs")
+    const registryDataDir = join(workspace, "registry-data")
+    await mkdir(certsDir)
+    await mkdir(registryDataDir)
+    await symlink(certsDir, publicCertsDir)
+    await writeFile(join(certsDir, "token.key"), "EXISTING-KEY\n")
+    await writeFile(join(certsDir, "token.crt"), "EXISTING-CERT\n")
+
+    await expect(
+      runInitCerts({
+        certsDir,
+        publicCertsDir,
+        registryDataDir,
+      }),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("must be distinct"),
+    })
+    expect(await readFile(join(certsDir, "token.key"), "utf8")).toBe(
+      "EXISTING-KEY\n",
+    )
+    expect(await readFile(join(certsDir, "token.crt"), "utf8")).toBe(
+      "EXISTING-CERT\n",
+    )
+  })
+
+  it("fails loudly when only token.key exists without overwriting it or creating token.crt", async () => {
+    const workspace = await createTempDir("init-key-only")
+    const certsDir = join(workspace, "certs")
+    const publicCertsDir = join(workspace, "public-certs")
+    const registryDataDir = join(workspace, "registry-data")
+    await mkdir(certsDir)
+    await mkdir(publicCertsDir)
+    await mkdir(registryDataDir)
+    await writeFile(join(certsDir, "token.key"), "EXISTING-KEY\n")
+
+    await expect(
+      runInitCerts({
+        certsDir,
+        publicCertsDir,
+        registryDataDir,
+      }),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("Partial signing keypair"),
+    })
+    expect(await readFile(join(certsDir, "token.key"), "utf8")).toBe(
+      "EXISTING-KEY\n",
+    )
+    await expect(access(join(certsDir, "token.crt"))).rejects.toThrow()
+    await expect(access(join(publicCertsDir, "token.crt"))).rejects.toThrow()
+  })
+
+  it("fails loudly when only token.crt exists without generating a private key inside the directory", async () => {
+    const workspace = await createTempDir("init-crt-only")
+    const certsDir = join(workspace, "certs")
+    const publicCertsDir = join(workspace, "public-certs")
+    const registryDataDir = join(workspace, "registry-data")
+    await mkdir(certsDir)
+    await mkdir(publicCertsDir)
+    await mkdir(registryDataDir)
+    await writeFile(join(certsDir, "token.crt"), "EXISTING-CERT\n")
+
+    await expect(
+      runInitCerts({
+        certsDir,
+        publicCertsDir,
+        registryDataDir,
+      }),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("Partial signing keypair"),
+    })
+    expect(await readFile(join(certsDir, "token.crt"), "utf8")).toBe(
+      "EXISTING-CERT\n",
+    )
+    await expect(access(join(certsDir, "token.key"))).rejects.toThrow()
+    await expect(access(join(publicCertsDir, "token.crt"))).rejects.toThrow()
+  })
+
+  it.each([
+    { label: "empty token.key", keyContent: "", crtContent: "EXISTING-CERT\n" },
+    { label: "empty token.crt", keyContent: "EXISTING-KEY\n", crtContent: "" },
+  ])(
+    "fails loudly on $label without overwriting existing files",
+    async ({ keyContent, crtContent }) => {
+      const workspace = await createTempDir("init-empty-file")
+      const certsDir = join(workspace, "certs")
+      const publicCertsDir = join(workspace, "public-certs")
+      const registryDataDir = join(workspace, "registry-data")
+      await mkdir(certsDir)
+      await mkdir(publicCertsDir)
+      await mkdir(registryDataDir)
+      await writeFile(join(certsDir, "token.key"), keyContent)
+      await writeFile(join(certsDir, "token.crt"), crtContent)
+
+      await expect(
+        runInitCerts({
+          certsDir,
+          publicCertsDir,
+          registryDataDir,
+        }),
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("Invalid or empty signing keypair"),
+      })
+      expect(await readFile(join(certsDir, "token.key"), "utf8")).toBe(
+        keyContent,
+      )
+      expect(await readFile(join(certsDir, "token.crt"), "utf8")).toBe(
+        crtContent,
+      )
+      await expect(access(join(publicCertsDir, "token.crt"))).rejects.toThrow()
+    },
+  )
+
+  it("fails loudly on a broken symlink keypair file without modifying existing files", async () => {
+    const workspace = await createTempDir("init-broken-symlink")
+    const certsDir = join(workspace, "certs")
+    const publicCertsDir = join(workspace, "public-certs")
+    const registryDataDir = join(workspace, "registry-data")
+    await mkdir(certsDir)
+    await mkdir(publicCertsDir)
+    await mkdir(registryDataDir)
+    await symlink(join(workspace, "missing.key"), join(certsDir, "token.key"))
+    await writeFile(join(certsDir, "token.crt"), "EXISTING-CERT\n")
+
+    await expect(
+      runInitCerts({
+        certsDir,
+        publicCertsDir,
+        registryDataDir,
+      }),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("Invalid or empty signing keypair"),
+    })
+    expect(await readFile(join(certsDir, "token.crt"), "utf8")).toBe(
+      "EXISTING-CERT\n",
+    )
+    await expect(access(join(publicCertsDir, "token.crt"))).rejects.toThrow()
   })
 })
