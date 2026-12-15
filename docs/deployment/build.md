@@ -61,12 +61,12 @@ docker compose --env-file .env \
 
 The build override selects four targets in the root `Dockerfile`:
 
-| Image              | Responsibility                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------------- |
-| `dockyard/init`    | Generate missing registry signing material, then exit.                                      |
-| `dockyard/migrate` | Apply Drizzle migrations and create the first admin if the users table is empty, then exit. |
-| `dockyard/web`     | Serve the UI, application APIs, and token endpoint.                                         |
-| `dockyard/ingress` | Generate Caddy configuration from environment URLs and route public traffic.                |
+| Image              | Responsibility                                                                                                                                                      |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dockyard/init`    | Generate missing registry signing material, sync only the public verifier certificate for the non-root registry, and prepare registry storage ownership, then exit. |
+| `dockyard/migrate` | Apply Drizzle migrations and create the first admin if the users table is empty, then exit.                                                                         |
+| `dockyard/web`     | Serve the UI, application APIs, and token endpoint.                                                                                                                 |
+| `dockyard/ingress` | Generate Caddy configuration from environment URLs and route public traffic.                                                                                        |
 
 PostgreSQL and Distribution use upstream images rather than local build targets. `init` and `migrate` showing **`Exited (0)` is normal**. Failed migrations prevent web startup. The default HTTP ingress has no mounts and does not need a Caddyfile.
 
@@ -122,6 +122,8 @@ docker compose --env-file .env \
   -f deploy/compose.build.yaml \
   up --build --remove-orphans --wait --wait-timeout 240
 ```
+
+Existing `token.key` and `token.crt` files in `registry_certs` are preserved across upgrades. `init` copies only the public `token.crt` into the separate `registry_public_certs` volume mounted read-only into the non-root `registry` container (`1001:1001`), and adjusts `registry_data` ownership to `1001:1001` when upgrading from older root-owned registry storage. If your deployment overrides Compose volumes with host bind mounts, mount the private signing directory only into `init` (`/certs`) and `web` (`/certs:ro`), mount a separate public certificate directory into `init` (`/public-certs`) and `registry` (`/certs:ro`), and mount the registry data directory into `init` (`/var/lib/registry`).
 
 If using a deployment-specific override, include that file in startup and operational commands too. Coordinate upgrades with your backup and maintenance process, especially when database migrations change the schema.
 
