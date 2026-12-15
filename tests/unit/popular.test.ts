@@ -269,4 +269,88 @@ describe("popularPublic caching, coalescing, and query deduplication", () => {
     await popularPublic()
     expect(projectQueries).toBe(3)
   })
+
+  it("does not cache stale in-flight results or coalesce onto them after invalidatePopularCache()", async () => {
+    let visibility: "public" | "private" = "public"
+    let releaseFirstDb!: () => void
+    const firstDbGate = new Promise<void>((resolve) => {
+      releaseFirstDb = resolve
+    })
+    let repoQueryCount = 0
+
+    mocks.dbSelect.mockImplementation(() => ({
+      from: (table: unknown) => {
+        if (table === projectTable) {
+          return Promise.resolve([
+            {
+              name: "team",
+              description: "Team project",
+              visibility: "public" as const,
+              updatedAt: new Date("2026-12-15T11:00:00Z"),
+              deletedAt: null,
+            },
+          ])
+        }
+        if (table === repositories) {
+          repoQueryCount++
+          const snapshotVisibility = visibility
+          if (repoQueryCount === 1) {
+            return firstDbGate.then(() => [
+              {
+                name: "team/api",
+                description: "Public API",
+                visibility: snapshotVisibility,
+                updatedAt: new Date("2026-12-15T11:00:00Z"),
+                deletedAt: null,
+              },
+            ])
+          }
+          return Promise.resolve([
+            {
+              name: "team/api",
+              description: "Public API",
+              visibility: snapshotVisibility,
+              updatedAt: new Date("2026-12-15T11:00:00Z"),
+              deletedAt: null,
+            },
+          ])
+        }
+        return Promise.resolve([])
+      },
+    }))
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/v2/_catalog"))
+        return new Response(JSON.stringify({ repositories: ["team/api"] }))
+      if (url.includes("/v2/team/api/tags/list"))
+        return new Response(JSON.stringify({ tags: ["latest"] }))
+      return new Response(null, { status: 404 })
+    })
+
+    // Start an anonymous popularPublic() call while team/api is still public.
+    const staleInFlight = popularPublic()
+    await vi.waitFor(() => expect(repoQueryCount).toBe(1))
+
+    // Maintainer flips team/api to private and invalidates the popular cache mid-flight.
+    visibility = "private"
+    invalidatePopularCache()
+
+    // Post-invalidation caller must NOT coalesce onto the stale promise.
+    const freshCall = popularPublic()
+    await vi.waitFor(() => expect(repoQueryCount).toBe(2))
+
+    // Resolve the stale in-flight call AFTER the fresh call has started/finished.
+    const freshResult = await freshCall
+    expect(freshResult.images).toEqual([])
+    expect(freshResult.publicImageCount).toBe(0)
+
+    releaseFirstDb()
+    const staleResult = await staleInFlight
+    expect(staleResult.images.map((entry) => entry.name)).toEqual(["team/api"])
+
+    // The cache must retain the fresh private-excluded result, never the stale one.
+    const cached = await popularPublic()
+    expect(cached.images).toEqual([])
+    expect(cached.publicImageCount).toBe(0)
+    expect(repoQueryCount).toBe(2)
+  })
 })

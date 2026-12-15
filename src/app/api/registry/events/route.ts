@@ -47,6 +47,13 @@ export async function POST(request: Request) {
         continue
       }
       const name = event.target.repository
+      if (event.action === "delete") {
+        if (name && validRepositoryName(name)) {
+          invalidateRegistryCatalogCache(name)
+          invalidatePopularCache()
+        }
+        continue
+      }
       const type = event.target.mediaType ?? ""
       if (
         event.action !== "push" ||

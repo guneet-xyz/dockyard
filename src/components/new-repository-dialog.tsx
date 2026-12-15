@@ -63,6 +63,7 @@ export function NewRepositoryDialog({
       client.invalidateQueries({ queryKey: ["repositories"] })
       client.invalidateQueries({ queryKey: ["projects"] })
       client.invalidateQueries({ queryKey: ["project"] })
+      client.invalidateQueries({ queryKey: ["popular"] })
       setOpen(false)
       toast.success("Image created. Ready for your first push.")
       router.push(imageHref(projectName ? `${projectName}/${name}` : name))

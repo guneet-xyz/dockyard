@@ -80,6 +80,7 @@ export function LogoEditor({
         "repositories",
         "project",
         "projects",
+        "popular",
         "activity",
       ])
         void client.invalidateQueries({ queryKey: [key] })

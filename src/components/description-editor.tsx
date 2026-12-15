@@ -46,6 +46,7 @@ export function DescriptionEditor({
         "repositories",
         "project",
         "projects",
+        "popular",
         "activity",
       ])
         void client.invalidateQueries({ queryKey: [key] })

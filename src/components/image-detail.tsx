@@ -87,6 +87,7 @@ function RepositorySettings({ repository }: { repository: Repository }) {
       client.invalidateQueries({ queryKey: ["repositories"] })
       client.invalidateQueries({ queryKey: ["projects"] })
       client.invalidateQueries({ queryKey: ["project"] })
+      client.invalidateQueries({ queryKey: ["popular"] })
       toast.success("Repository settings saved.")
     },
     onError: (error) => toast.error(error.message),
@@ -180,6 +181,7 @@ export default function ImageDetail({ name }: { name: string }) {
       client.invalidateQueries({ queryKey: ["repositories"] })
       client.invalidateQueries({ queryKey: ["projects"] })
       client.invalidateQueries({ queryKey: ["project"] })
+      client.invalidateQueries({ queryKey: ["popular"] })
       toast.success("Image manifest deleted.")
     },
     onError: (error) => toast.error(error.message),

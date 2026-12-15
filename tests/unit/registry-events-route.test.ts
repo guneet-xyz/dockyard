@@ -190,4 +190,38 @@ describe("POST /api/registry/events body size limits", () => {
     expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
     expect(mocks.invalidateCatalog).not.toHaveBeenCalled()
   })
+
+  it("invalidates catalog and popular caches on external CLI delete webhooks even without mediaType", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/registry/events", {
+        method: "POST",
+        headers: { authorization: `Bearer ${SECRET}` },
+        body: JSON.stringify({
+          events: [
+            {
+              id: "33333333-3333-4333-8333-333333333333",
+              action: "delete",
+              timestamp: new Date().toISOString(),
+              target: {
+                repository: "team/app",
+                digest: `sha256:${"c".repeat(64)}`,
+              },
+            },
+            {
+              id: "44444444-4444-4444-8444-444444444444",
+              action: "delete",
+              timestamp: new Date().toISOString(),
+              target: {
+                repository: "../invalid",
+              },
+            },
+          ],
+        }),
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(mocks.invalidateCatalog).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidateCatalog).toHaveBeenCalledWith("team/app")
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+  })
 })

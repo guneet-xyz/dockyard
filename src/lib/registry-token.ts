@@ -10,6 +10,9 @@ export const SERVICE_TOKEN_SUBJECT = "dockyard-service"
 export const SERVICE_TOKEN_TTL_SECONDS = 300
 export const SERVICE_TOKEN_REFRESH_MARGIN_MS = 60_000
 export const SERVICE_TOKEN_BATCH_SIZE = 50
+// Keep raw `access` JSON bounded so `Authorization: Bearer <jwt>` stays well
+// under 8 KiB even with an embedded RSA-4096 x5c certificate and 255-char repo names.
+export const SERVICE_TOKEN_MAX_ACCESS_BYTES = 2_800
 export const SERVICE_TOKEN_CACHE_MAX_ENTRIES = 256
 
 let keyMaterial:
@@ -79,7 +82,7 @@ function normalizeAccess(access: RegistryAccess[]): RegistryAccess[] {
     { type: string; name: string; actions: Set<string> }
   >()
   for (const entry of access) {
-    const key = `${entry.type}\0${entry.name}`
+    const key = JSON.stringify([entry.type, entry.name])
     let current = merged.get(key)
     if (!current) {
       current = { type: entry.type, name: entry.name, actions: new Set() }
@@ -158,24 +161,45 @@ export async function serviceRegistryToken(
 }
 
 // Batch repository pull scopes into bounded multi-scope JWTs so catalog refreshes
-// sign O(N / batchSize) tokens on cold start and 0 tokens while cached.
+// sign O(N / batchSize) tokens on cold start and 0 tokens while cached, while
+// staying safely within HTTP Authorization header limits for long repository names.
 export async function serviceRepositoryPullTokens(
   names: string[],
   batchSize = SERVICE_TOKEN_BATCH_SIZE,
+  maxAccessBytes = SERVICE_TOKEN_MAX_ACCESS_BYTES,
 ): Promise<Map<string, string>> {
   const unique = [...new Set(names)].sort()
   const tokens = new Map<string, string>()
   const size = Math.max(1, batchSize)
-  for (let i = 0; i < unique.length; i += size) {
-    const chunk = unique.slice(i, i + size)
-    const token = await serviceRegistryToken(
-      chunk.map((name) => ({
-        type: "repository",
-        name,
-        actions: ["pull"],
-      })),
-    )
-    for (const name of chunk) tokens.set(name, token)
+  const byteBudget = Math.max(1, maxAccessBytes)
+  const chunks: RegistryAccess[][] = []
+  let current: RegistryAccess[] = []
+  let currentBytes = 2 // JSON array brackets `[]`
+
+  for (const name of unique) {
+    const scope: RegistryAccess = {
+      type: "repository",
+      name,
+      actions: ["pull"],
+    }
+    const entryBytes = Buffer.byteLength(JSON.stringify(scope))
+    const addedBytes = current.length ? entryBytes + 1 : entryBytes
+    if (
+      current.length > 0 &&
+      (current.length >= size || currentBytes + addedBytes > byteBudget)
+    ) {
+      chunks.push(current)
+      current = []
+      currentBytes = 2
+    }
+    current.push(scope)
+    currentBytes += current.length === 1 ? entryBytes : entryBytes + 1
+  }
+  if (current.length) chunks.push(current)
+
+  for (const chunk of chunks) {
+    const token = await serviceRegistryToken(chunk)
+    for (const scope of chunk) tokens.set(scope.name, token)
   }
   return tokens
 }

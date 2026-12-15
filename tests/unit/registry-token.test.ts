@@ -46,6 +46,7 @@ process.env.REGISTRY_TOKEN_CERT_PATH = certPath
 const {
   resetServiceTokenCache,
   SERVICE_TOKEN_CACHE_MAX_ENTRIES,
+  SERVICE_TOKEN_MAX_ACCESS_BYTES,
   SERVICE_TOKEN_REFRESH_MARGIN_MS,
   SERVICE_TOKEN_SUBJECT,
   SERVICE_TOKEN_TTL_SECONDS,
@@ -165,6 +166,41 @@ describe("internal service registry token caching and batching", () => {
     for (const name of names) {
       expect(secondBatch.get(name)).toBe(firstBatch.get(name))
     }
+  })
+
+  it("splits 50 max-length (255-char) repository names to keep Authorization headers well under 8 KiB", async () => {
+    const names = Array.from({ length: 50 }, (_, i) => {
+      const prefix = `project-${String(i).padStart(2, "0")}/`
+      return `${prefix}${"a".repeat(255 - prefix.length)}`
+    })
+    expect(names.every((name) => name.length === 255)).toBe(true)
+
+    const tokens = await serviceRepositoryPullTokens(names)
+    expect(tokens.size).toBe(50)
+    const distinctTokens = new Set(tokens.values())
+    expect(distinctTokens.size).toBeGreaterThan(1)
+
+    const covered: string[] = []
+    for (const token of distinctTokens) {
+      const authHeaderBytes = Buffer.byteLength(
+        `Authorization: Bearer ${token}`,
+      )
+      // Test cert is RSA-2048; even adding ~1.8 KiB for RSA-4096 x5c + signature stays < 8 KiB.
+      expect(authHeaderBytes).toBeLessThan(6_400)
+      expect(authHeaderBytes + 1_800).toBeLessThan(8_192)
+
+      const { payload } = await jwtVerify(token, publicKey)
+      const access = payload.access as Array<{
+        type: string
+        name: string
+        actions: string[]
+      }>
+      expect(Buffer.byteLength(JSON.stringify(access))).toBeLessThanOrEqual(
+        SERVICE_TOKEN_MAX_ACCESS_BYTES,
+      )
+      for (const entry of access) covered.push(entry.name)
+    }
+    expect(covered.sort()).toEqual([...names].sort())
   })
 
   it("keeps external user/key signRegistryToken completely uncached", async () => {
