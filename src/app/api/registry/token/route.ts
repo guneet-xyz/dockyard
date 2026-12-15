@@ -4,7 +4,7 @@ import { authenticateAccessKey, type AuthenticatedKey } from "@/lib/access-keys"
 import { checkCredentials } from "@/lib/auth"
 import { config } from "@/lib/config"
 import { db } from "@/lib/db"
-import { apiError, HttpError } from "@/lib/http"
+import { apiError, clientIp, HttpError } from "@/lib/http"
 import { validImageRepository } from "@/lib/image-names"
 import { allowedKeyActions } from "@/lib/key-permissions"
 import { allowedActions, validRepositoryName } from "@/lib/permissions"
@@ -37,11 +37,12 @@ export async function GET(request: Request) {
       if (separator < 0) throw new HttpError(401, "Invalid credentials.")
       const username = decoded.slice(0, separator)
       const password = decoded.slice(separator + 1)
+      const ip = clientIp(request)
       if (username.startsWith("_key_")) {
-        key = await authenticateAccessKey(username, password)
+        key = await authenticateAccessKey(username, password, ip)
         user = key?.user ?? null
       } else {
-        user = await checkCredentials(username, password)
+        user = await checkCredentials(username, password, ip)
       }
       if (!user) throw new HttpError(401, "Invalid credentials.")
     }

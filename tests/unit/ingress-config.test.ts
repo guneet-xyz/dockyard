@@ -16,6 +16,7 @@ function render(env: Record<string, string> = {}) {
       INGRESS_PUBLIC_URL: "http://localhost:3000",
       WEB_UPSTREAM_URL: "http://web:3000",
       REGISTRY_UPSTREAM_URL: "http://registry:5000",
+      TRUSTED_PROXIES: "",
       ...env,
     },
   })
@@ -157,4 +158,61 @@ describe("environment-driven ingress configuration", () => {
     expect(result).toMatchObject({ code: 1 })
     expect(`${result.stdout}${result.stderr}`).not.toContain("private-password")
   })
+
+  it("omits trusted_proxies by default when TRUSTED_PROXIES is unset or blank", async () => {
+    const { stdout: unsetStdout } = await render({ TRUSTED_PROXIES: "" })
+    expect(unsetStdout).not.toContain("trusted_proxies")
+    expect(unsetStdout).not.toContain("servers {")
+
+    const { stdout: blankStdout } = await render({ TRUSTED_PROXIES: "  ,  " })
+    expect(blankStdout).not.toContain("trusted_proxies")
+    expect(blankStdout).not.toContain("servers {")
+  })
+
+  it("renders Caddy global trusted_proxies static block for valid IPv4 and IPv6 addresses and CIDRs", async () => {
+    const { stdout: httpStdout } = await render({
+      TRUSTED_PROXIES:
+        "10.88.0.0/16, 172.16.0.0/12  127.0.0.1,::1,fd00::/8,::ffff:10.88.0.2/128",
+    })
+    expect(httpStdout).toContain(
+      "{\n  auto_https off\n  servers {\n    trusted_proxies static 10.88.0.0/16 172.16.0.0/12 127.0.0.1 ::1 fd00::/8 ::ffff:10.88.0.2/128\n  }\n}",
+    )
+
+    const { stdout: httpsStdout } = await render({
+      INGRESS_PUBLIC_URL: "https://dockyard.example.com",
+      TRUSTED_PROXIES: "10.88.0.2, 2001:db8::/32",
+    })
+    expect(httpsStdout).toContain(
+      "{\n  auto_https disable_redirects\n  servers {\n    trusted_proxies static 10.88.0.2 2001:db8::/32\n  }\n}",
+    )
+  })
+
+  it.each([
+    "private_ranges",
+    "10.0.0.0/33",
+    "10.0.0.0/08",
+    "10.0.0.0/-1",
+    "10.0.0.0/",
+    "256.0.0.1",
+    "01.2.3.4",
+    "10.0.0.*",
+    "2001:db8::/129",
+    "2001:db8:::1",
+    "2001::db8::1",
+    ":2001:db8::1",
+    "2001:db8::1:",
+    "1:2:3:4:5:6:7:8::",
+    "10.88.0.0/16\nimport /secrets",
+    "10.88.0.0/16\r",
+    "10.88.0.0/16 { respond unsafe }",
+    "{env.SECRET}",
+  ])(
+    "rejects an invalid or unsafe TRUSTED_PROXIES value: %j",
+    async (value) => {
+      await expect(render({ TRUSTED_PROXIES: value })).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("TRUSTED_PROXIES must be"),
+      })
+    },
+  )
 })

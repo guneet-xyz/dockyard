@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   lock: vi.fn(),
   sign: vi.fn(),
   metadata: vi.fn(),
+  checkCredentials: vi.fn(),
 }))
 vi.mock("@/lib/db", () => ({
   db: () => ({
@@ -24,13 +25,7 @@ vi.mock("@/lib/db", () => ({
   }),
 }))
 vi.mock("@/lib/auth", () => ({
-  checkCredentials: async () => ({
-    id: "owner",
-    username: "maintainer",
-    name: "Maintainer",
-    role: "maintainer",
-    enabled: true,
-  }),
+  checkCredentials: (...args: unknown[]) => mocks.checkCredentials(...args),
 }))
 vi.mock("@/lib/access-keys", () => ({ authenticateAccessKey: vi.fn() }))
 vi.mock("@/lib/resource-locks", () => ({ lockImageNamespace: mocks.lock }))
@@ -47,6 +42,13 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.active = false
   mocks.events.length = 0
+  mocks.checkCredentials.mockResolvedValue({
+    id: "owner",
+    username: "maintainer",
+    name: "Maintainer",
+    role: "maintainer",
+    enabled: true,
+  })
   mocks.lock.mockImplementation(async (_tx, name, write) => {
     expect(mocks.active).toBe(true)
     expect(write).toBe(false)
@@ -75,11 +77,17 @@ describe("token issuance coordinated with deletion", () => {
       {
         headers: {
           Authorization: `Basic ${Buffer.from("maintainer:dummy").toString("base64")}`,
+          "X-Forwarded-For": "203.0.113.19",
         },
       },
     )
     const response = await GET(request)
     expect(response.status).toBe(200)
+    expect(mocks.checkCredentials).toHaveBeenCalledWith(
+      "maintainer",
+      "dummy",
+      "203.0.113.19",
+    )
     expect(mocks.events).toEqual([
       "begin",
       "lock:team/api",

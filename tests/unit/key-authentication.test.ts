@@ -67,12 +67,21 @@ beforeEach(() => {
 })
 
 describe("key authentication during rotation", () => {
-  it("rechecks the validated hash before accepting the secret", async () => {
+  it("rechecks the validated hash before accepting the secret and forwards client IP", async () => {
     const authenticated = await authenticateAccessKey(
       credentials.username,
       credentials.secret,
+      "203.0.113.42",
     )
     expect(authenticated?.id).toBe(credentials.id)
+    expect(mocks.consume).toHaveBeenCalledWith(
+      credentials.username,
+      "203.0.113.42",
+    )
+    expect(mocks.reset).toHaveBeenCalledWith(
+      credentials.username,
+      "203.0.113.42",
+    )
     const query = new PgDialect().sqlToQuery(mocks.updateWhere.mock.calls[0][0])
     expect(query.sql).toContain('"secret_hash" =')
     expect(query.params).toContain(credentials.secretHash)

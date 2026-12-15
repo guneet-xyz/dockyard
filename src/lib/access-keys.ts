@@ -74,10 +74,11 @@ export type AuthenticatedKey = {
 export async function authenticateAccessKey(
   username: string,
   secret: string,
+  ip = "unknown",
 ): Promise<AuthenticatedKey | null> {
   const id = keyId(username)
   if (!id || !secret || secret.length > 128) return null
-  await consumeCredentialAttempt(keyUsername(id))
+  await consumeCredentialAttempt(keyUsername(id), ip)
   const [row] = await db()
     .select({
       key: accessKeys,
@@ -107,7 +108,7 @@ export async function authenticateAccessKey(
         Math.floor(Date.now() / 1000))
   )
     return null
-  await resetCredentialAttempts(keyUsername(id))
+  await resetCredentialAttempts(keyUsername(id), ip)
   // A concurrent rotation must invalidate authentication that read the previous hash.
   const updated = await db()
     .update(accessKeys)
