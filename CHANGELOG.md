@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/guneet-xyz/dockyard/compare/v0.4.2...v0.5.0) (2026-12-15)
+
+
+### Features
+
+* update favicon and icon kit from Sigil ([#37](https://github.com/guneet-xyz/dockyard/issues/37)) ([e9efa24](https://github.com/guneet-xyz/dockyard/commit/e9efa24d41f49c1cd934d45f61a60b7b1ea864e2))
+
 ## [0.4.2](https://github.com/guneet-xyz/dockyard/compare/v0.4.1...v0.4.2) (2026-12-15)
 
 
