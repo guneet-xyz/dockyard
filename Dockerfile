@@ -50,5 +50,6 @@ FROM runtime AS web
 ENV NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
 COPY --from=web-builder --chown=dockyard:dockyard /app/.next/standalone ./
 COPY --from=web-builder --chown=dockyard:dockyard /app/.next/static ./.next/static
+COPY --from=web-builder --chown=dockyard:dockyard /app/public ./public
 EXPOSE 3000
 CMD ["node", "server.js"]
