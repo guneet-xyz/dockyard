@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   lock: vi.fn(),
   sign: vi.fn(),
   metadata: vi.fn(),
+  repositoryExists: vi.fn(),
   checkCredentials: vi.fn(),
 }))
 vi.mock("@/lib/db", () => ({
@@ -31,7 +32,7 @@ vi.mock("@/lib/access-keys", () => ({ authenticateAccessKey: vi.fn() }))
 vi.mock("@/lib/resource-locks", () => ({ lockImageNamespace: mocks.lock }))
 vi.mock("@/lib/registry", () => ({
   repositoryMetadata: mocks.metadata,
-  repositoryExists: vi.fn(),
+  repositoryExists: mocks.repositoryExists,
 }))
 vi.mock("@/lib/registry-token", () => ({
   signRegistryToken: mocks.sign,
@@ -55,13 +56,20 @@ beforeEach(() => {
     mocks.events.push(`lock:${name}`)
   })
   mocks.metadata.mockImplementation(async (name, tx) => {
-    expect(tx).toEqual({ marker: "tx" })
-    mocks.events.push(`read:${name}`)
+    if (tx) expect(tx).toEqual({ marker: "tx" })
+    mocks.events.push(`${tx ? "read" : "preread"}:${name}`)
     return {
       visibility: "public",
       configured: true,
       deleted: name.endsWith("gone"),
+      deleting: false,
+      deletingAt: null,
     }
+  })
+  mocks.repositoryExists.mockImplementation(async (name: string) => {
+    expect(mocks.active).toBe(false)
+    mocks.events.push(`http-exists:${name}`)
+    return true
   })
   mocks.sign.mockImplementation(async () => {
     expect(mocks.active).toBe(true)
@@ -100,6 +108,119 @@ describe("token issuance coordinated with deletion", () => {
     expect(mocks.sign.mock.calls[0][1]).toEqual([
       { type: "repository", name: "team/gone", actions: [] },
       { type: "repository", name: "team/api", actions: ["pull", "push"] },
+    ])
+    expect(mocks.repositoryExists).not.toHaveBeenCalled()
+  })
+
+  it("denies all actions when deletingAt is set on a repository or its parent project", async () => {
+    mocks.metadata.mockImplementation(async (name, tx) => {
+      if (tx) expect(tx).toEqual({ marker: "tx" })
+      const deletingAt =
+        name === "team/retiring" || name === "retiring-proj/api"
+          ? new Date()
+          : null
+      return {
+        visibility: "public",
+        configured: true,
+        deleted: false,
+        deleting: Boolean(deletingAt),
+        deletingAt,
+      }
+    })
+    const request = new Request(
+      "http://localhost/api/registry/token?service=dockyard-registry&scope=repository:team/retiring:pull,push,delete&scope=repository:retiring-proj/api:pull,push&scope=repository:team/active:pull,push",
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from("maintainer:dummy").toString("base64")}`,
+        },
+      },
+    )
+    const response = await GET(request)
+    expect(response.status).toBe(200)
+    expect(mocks.sign.mock.calls[0][1]).toEqual([
+      { type: "repository", name: "team/retiring", actions: [] },
+      { type: "repository", name: "retiring-proj/api", actions: [] },
+      { type: "repository", name: "team/active", actions: ["pull", "push"] },
+    ])
+  })
+
+  it("probes repositoryExists for unconfigured legacy push scopes outside the DB transaction", async () => {
+    mocks.metadata.mockImplementation(async (name, tx) => {
+      mocks.events.push(`${tx ? "read" : "preread"}:${name}`)
+      return {
+        visibility: "public",
+        configured: false,
+        deleted: false,
+        deleting: false,
+        deletingAt: null,
+      }
+    })
+    mocks.repositoryExists.mockImplementation(async (name: string) => {
+      expect(mocks.active).toBe(false)
+      mocks.events.push(`http-exists:${name}`)
+      return name === "legacy-existing"
+    })
+    const request = new Request(
+      "http://localhost/api/registry/token?service=dockyard-registry&scope=repository:legacy-existing:pull,push,delete&scope=repository:legacy-new:pull,push,delete",
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from("maintainer:dummy").toString("base64")}`,
+        },
+      },
+    )
+    const response = await GET(request)
+    expect(response.status).toBe(200)
+    expect(mocks.events).toEqual([
+      "preread:legacy-existing",
+      "http-exists:legacy-existing",
+      "preread:legacy-new",
+      "http-exists:legacy-new",
+      "begin",
+      "lock:legacy-existing",
+      "lock:legacy-new",
+      "read:legacy-existing",
+      "read:legacy-new",
+      "sign",
+      "commit",
+    ])
+    expect(mocks.sign.mock.calls[0][1]).toEqual([
+      {
+        type: "repository",
+        name: "legacy-existing",
+        actions: ["pull", "push", "delete"],
+      },
+      { type: "repository", name: "legacy-new", actions: ["pull"] },
+    ])
+  })
+
+  it("skips Distribution HTTP when DB metadata already resolves a legacy push scope", async () => {
+    mocks.metadata.mockImplementation(async (name, tx) => {
+      mocks.events.push(`${tx ? "read" : "preread"}:${name}`)
+      return {
+        visibility: "public",
+        configured: true,
+        deleted: false,
+        deleting: false,
+        deletingAt: null,
+      }
+    })
+    const request = new Request(
+      "http://localhost/api/registry/token?service=dockyard-registry&scope=repository:legacy-configured:pull,push",
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from("maintainer:dummy").toString("base64")}`,
+        },
+      },
+    )
+    const response = await GET(request)
+    expect(response.status).toBe(200)
+    expect(mocks.repositoryExists).not.toHaveBeenCalled()
+    expect(mocks.sign.mock.calls[0][1]).toEqual([
+      {
+        type: "repository",
+        name: "legacy-configured",
+        actions: ["pull", "push"],
+      },
     ])
   })
 })

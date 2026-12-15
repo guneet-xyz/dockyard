@@ -346,11 +346,19 @@ export async function repositoryMetadata(
           .then((rows) => rows[0])
       : Promise.resolve(undefined),
   ])
+  const deletingAt =
+    metadata?.deletingAt && project?.deletingAt
+      ? metadata.deletingAt > project.deletingAt
+        ? metadata.deletingAt
+        : project.deletingAt
+      : (metadata?.deletingAt ?? project?.deletingAt ?? null)
   return {
     name,
     ...identity,
     configured: Boolean(metadata),
     deleted: Boolean(metadata?.deletedAt || project?.deletedAt),
+    deleting: Boolean(deletingAt),
+    deletingAt,
     projectVisibility: project?.visibility ?? null,
     visibility: effectiveVisibility(
       metadata?.visibility,

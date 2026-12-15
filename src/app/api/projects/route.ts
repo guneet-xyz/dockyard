@@ -1,4 +1,4 @@
-import { isNotNull } from "drizzle-orm"
+import { and, eq, isNotNull, isNull } from "drizzle-orm"
 import { NextResponse } from "next/server"
 import { z } from "zod"
 
@@ -54,6 +54,13 @@ export async function POST(request: Request) {
       })
       .parse(await jsonBody(request))
     const project = await withProjectResource(input.name, async (tx) => {
+      const [existing] = await tx
+        .select({ deletingAt: projects.deletingAt })
+        .from(projects)
+        .where(eq(projects.name, input.name))
+        .limit(1)
+      if (existing?.deletingAt)
+        throw new HttpError(409, "This project is currently being deleted.")
       const [created] = await tx
         .insert(projects)
         .values(input)
@@ -62,11 +69,15 @@ export async function POST(request: Request) {
           set: {
             ...input,
             deletedAt: null,
+            deletingAt: null,
             createdAt: new Date(),
             updatedAt: new Date(),
             pullCountsResetAt: new Date(),
           },
-          setWhere: isNotNull(projects.deletedAt),
+          setWhere: and(
+            isNotNull(projects.deletedAt),
+            isNull(projects.deletingAt),
+          ),
         })
         .returning()
       return created
