@@ -10,7 +10,7 @@ import { repositoryIdentity } from "@/lib/image-names"
 import { validRepositoryName } from "@/lib/permissions"
 import { invalidatePopularCache } from "@/lib/popular"
 import {
-  pruneRecentPulls,
+  pruneRecentPullsIfDue,
   recordPull,
   retractPublishingLookup,
 } from "@/lib/pull-counts"
@@ -113,8 +113,12 @@ export async function POST(request: Request) {
       invalidatePopularCache()
     }
     if (pulls) {
-      await pruneRecentPulls()
       invalidatePopularCache()
+      try {
+        await pruneRecentPullsIfDue()
+      } catch (error) {
+        console.warn("Failed to prune expired pull tracking rows:", error)
+      }
     }
     return NextResponse.json({ ok: true })
   } catch (error) {

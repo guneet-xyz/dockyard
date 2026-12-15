@@ -155,16 +155,55 @@ export async function retractPublishingLookup(
     )
 }
 
+export const PULL_WINDOW_RETENTION_MS = 10 * PULL_DEDUPLICATION_WINDOW_MS
+// Retain pull event receipts well beyond Distribution's in-memory retry horizon
+// while bounding registry_pull_events table growth.
+export const PULL_EVENT_RETENTION_MS = 72 * 60 * 60 * 1000
+export const PULL_PRUNE_INTERVAL_MS = 5 * 60 * 1000
+
+let lastPullPruneAt = 0
+
 // Closed windows no longer affect counting; keep a margin for delayed notifications.
-export async function pruneRecentPulls(connection: DatabaseExecutor = db()) {
+// Old receipt IDs are pruned once outside the 72-hour retry retention window.
+export async function pruneRecentPulls(
+  connection: DatabaseExecutor = db(),
+  now = new Date(),
+) {
+  const windowCutoff = new Date(now.getTime() - PULL_WINDOW_RETENTION_MS)
+  const eventCutoff = new Date(now.getTime() - PULL_EVENT_RETENTION_MS)
   await connection
     .delete(registryPullWindows)
-    .where(
-      lt(
-        registryPullWindows.countedAt,
-        new Date(Date.now() - 10 * PULL_DEDUPLICATION_WINDOW_MS),
-      ),
-    )
+    .where(lt(registryPullWindows.countedAt, windowCutoff))
+  await connection
+    .delete(registryPullEvents)
+    .where(lt(registryPullEvents.receivedAt, eventCutoff))
+}
+
+export async function pruneRecentPullsIfDue(
+  connection: DatabaseExecutor = db(),
+  now = new Date(),
+) {
+  const timestamp = now.getTime()
+  if (
+    lastPullPruneAt > 0 &&
+    timestamp >= lastPullPruneAt &&
+    timestamp - lastPullPruneAt < PULL_PRUNE_INTERVAL_MS
+  )
+    return false
+  lastPullPruneAt = timestamp
+  try {
+    await pruneRecentPulls(connection, now)
+    return true
+  } catch (error) {
+    // Allow a retry on a subsequent webhook without failing notification delivery.
+    lastPullPruneAt = 0
+    console.warn("Failed to prune expired pull tracking rows:", error)
+    return false
+  }
+}
+
+export function resetPullPruneTimer() {
+  lastPullPruneAt = 0
 }
 
 export async function repositoryPullTotals(

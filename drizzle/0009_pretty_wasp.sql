@@ -1,0 +1,1 @@
+CREATE INDEX "registry_pull_events_received_idx" ON "registry_pull_events" USING btree ("received_at");

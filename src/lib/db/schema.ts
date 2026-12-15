@@ -124,12 +124,16 @@ export const imageTagPulls = pgTable(
 )
 
 // A retry must not increment a counter twice. Do not retain client identities/IPs.
-export const registryPullEvents = pgTable("registry_pull_events", {
-  id: uuid("id").primaryKey(),
-  receivedAt: timestamp("received_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-})
+export const registryPullEvents = pgTable(
+  "registry_pull_events",
+  {
+    id: uuid("id").primaryKey(),
+    receivedAt: timestamp("received_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("registry_pull_events_received_idx").on(table.receivedAt)],
+)
 
 // Short-lived per-client windows that collapse repeated tag lookups into one pull.
 // The key is a keyed hash; rows are pruned shortly after their window closes.
