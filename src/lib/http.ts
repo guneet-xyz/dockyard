@@ -17,19 +17,17 @@ export class HttpError extends Error {
 
 export function clientIp(request: Request): string {
   const forwardedFor = request.headers.get("x-forwarded-for")
-  if (forwardedFor) {
+  if (forwardedFor !== null) {
     const trustedProxies = config.trustedProxies
-    const hops = forwardedFor
-      .split(",")
-      .map((part) => part.trim())
-      .filter(Boolean)
+    const hops = forwardedFor.split(",").map((part) => part.trim())
     let fallbackTrusted: string | null = null
     for (let index = hops.length - 1; index >= 0; index--) {
-      const parsed = parseIp(hops[index]!)
+      const hop = hops[index]!
+      const parsed = hop ? parseIp(hop) : null
       if (!parsed) {
-        // Stop on a malformed hop so an untrusted client cannot smuggle an IP to its left.
-        fallbackTrusted = null
-        break
+        // Stop on any empty or malformed hop so an untrusted client cannot smuggle
+        // an IP to its left or force fallback to a spoofable X-Real-IP header.
+        return "unknown"
       }
       if (isIpTrusted(parsed, trustedProxies)) {
         fallbackTrusted = parsed.normalized
@@ -37,7 +35,7 @@ export function clientIp(request: Request): string {
       }
       return parsed.normalized
     }
-    if (fallbackTrusted) return fallbackTrusted
+    return fallbackTrusted ?? "unknown"
   }
   const realIp = request.headers.get("x-real-ip")
   if (realIp) {

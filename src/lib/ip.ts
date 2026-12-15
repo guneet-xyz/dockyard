@@ -90,9 +90,11 @@ function formatIpv6(value: bigint): string {
   return `${head}::${tail}`
 }
 
+const IP_CHARACTERS = /^[0-9A-Fa-f:.]+$/
+
 export function parseIp(raw: string): ParsedIp | null {
   const trimmed = raw.trim()
-  if (!trimmed) return null
+  if (!trimmed || !IP_CHARACTERS.test(trimmed)) return null
   const version = isIP(trimmed)
   if (version === 4) {
     const value = parseIpv4ToBigInt(trimmed)
@@ -116,7 +118,9 @@ export function parseCidr(raw: string): ParsedCidr {
   if (parts.length > 2)
     throw new Error(`Invalid TRUSTED_PROXIES entry: "${trimmed}".`)
   const [address, prefixText] = parts
-  const version = isIP(address!)
+  if (!address || !IP_CHARACTERS.test(address))
+    throw new Error(`Invalid TRUSTED_PROXIES entry: "${trimmed}".`)
+  const version = isIP(address)
   if (version !== 4 && version !== 6)
     throw new Error(`Invalid TRUSTED_PROXIES entry: "${trimmed}".`)
 

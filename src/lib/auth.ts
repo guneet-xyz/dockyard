@@ -80,8 +80,10 @@ export async function pruneExpiredLoginAttemptsIfDue(now = new Date()) {
     await pruneExpiredLoginAttempts(now)
     return true
   } catch (error) {
+    // Allow a retry on a subsequent attempt without breaking authentication.
     lastAttemptCleanupAt = 0
-    throw error
+    console.warn("Failed to prune expired login attempts:", error)
+    return false
   }
 }
 

@@ -432,13 +432,32 @@ describe("dual-bucket login throttling and cleanup", () => {
     expect(mocks.attempts.has(recentExpiredKey)).toBe(false)
     expect(mocks.attempts.has(activeKey)).toBe(true)
 
-    // A transient cleanup failure resets the timer so the next attempt retries.
+    // A transient cleanup failure is logged without breaking authentication
+    // and resets the timer so the next attempt retries.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
     vi.advanceTimersByTime(LOGIN_ATTEMPT_CLEANUP_INTERVAL_MS)
     mocks.failNextDelete = true
-    await expect(pruneExpiredLoginAttemptsIfDue(new Date())).rejects.toThrow(
-      "transient db error",
+    expect(await pruneExpiredLoginAttemptsIfDue(new Date())).toBe(false)
+    expect(warnSpy).toHaveBeenCalledWith(
+      "Failed to prune expired login attempts:",
+      expect.any(Error),
     )
     expect(await pruneExpiredLoginAttemptsIfDue(new Date())).toBe(true)
+
+    // Verify checkCredentials() and consumeCredentialAttempt() still succeed
+    // when opportunistic pruning fails with a transient DB error.
+    vi.advanceTimersByTime(LOGIN_ATTEMPT_CLEANUP_INTERVAL_MS)
+    mocks.failNextDelete = true
+    const signedIn = await checkCredentials(
+      "admin",
+      "correct-admin",
+      "203.0.113.88",
+    )
+    expect(signedIn?.username).toBe("admin")
+    expect(warnSpy).toHaveBeenCalledTimes(2)
+    // Next attempt retries and succeeds at pruning.
+    expect(await pruneExpiredLoginAttemptsIfDue(new Date())).toBe(true)
+    warnSpy.mockRestore()
   })
 
   it("extracts spoof-resistant client IP in POST /api/auth/login with TRUSTED_PROXIES", async () => {

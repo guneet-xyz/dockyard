@@ -288,16 +288,47 @@ describe("clientIp extraction", () => {
     ).toBe("2001:db8::5")
   })
 
-  it("does not trust spoofed entries to the left of a malformed hop and falls back safely", () => {
+  it("does not trust spoofed entries to the left of a malformed hop and never falls through to X-Real-IP when X-Forwarded-For is present", () => {
     vi.stubEnv("TRUSTED_PROXIES", "10.88.0.0/16")
     expect(
       clientIp(
         new Request("http://localhost/api/auth/login", {
-          headers: { "x-forwarded-for": "198.51.100.9, not-an-ip, 10.88.0.2" },
+          headers: {
+            "x-forwarded-for": "198.51.100.9, not-an-ip, 10.88.0.2",
+            "x-real-ip": "1.2.3.4",
+          },
         }),
       ),
     ).toBe("unknown")
 
+    // Empty comma segments in X-Forwarded-For are treated as malformed and must
+    // neither skip to spoofed entries on the left nor fall back to X-Real-IP.
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: {
+            "x-forwarded-for": "198.51.100.9, , 10.88.0.2",
+            "x-real-ip": "1.2.3.4",
+          },
+        }),
+      ),
+    ).toBe("unknown")
+
+    vi.stubEnv("TRUSTED_PROXIES", undefined)
+    for (const malformedXff of [", ,", "", "198.51.100.9, ", "not-an-ip"]) {
+      expect(
+        clientIp(
+          new Request("http://localhost/api/auth/login", {
+            headers: {
+              "x-forwarded-for": malformedXff,
+              "x-real-ip": "1.2.3.4",
+            },
+          }),
+        ),
+      ).toBe("unknown")
+    }
+
+    // X-Real-IP is only consulted when X-Forwarded-For is absent.
     expect(
       clientIp(
         new Request("http://localhost/api/auth/login", {
@@ -317,5 +348,29 @@ describe("clientIp extraction", () => {
     expect(clientIp(new Request("http://localhost/api/auth/login"))).toBe(
       "unknown",
     )
+  })
+
+  it.each([
+    "fe80::%eth0",
+    "::%eth0",
+    "fe80::1%eth0.10",
+    "::ffff:192.0.2.1%eth0",
+    "fe80::1%eth0",
+  ])("rejects IPv6 zone ID %j cleanly without throwing", (zonedIp) => {
+    vi.stubEnv("TRUSTED_PROXIES", undefined)
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-forwarded-for": zonedIp, "x-real-ip": "203.0.113.5" },
+        }),
+      ),
+    ).toBe("unknown")
+    expect(
+      clientIp(
+        new Request("http://localhost/api/auth/login", {
+          headers: { "x-real-ip": zonedIp },
+        }),
+      ),
+    ).toBe("unknown")
   })
 })

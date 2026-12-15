@@ -61,6 +61,12 @@ describe("single-endpoint configuration", () => {
     "2001:db8::/abc",
     "256.0.0.1",
     "private_ranges",
+    "fe80::%eth0",
+    "::%eth0",
+    "fe80::1%eth0.10",
+    "::ffff:192.0.2.1%eth0",
+    "fe80::%eth0/64",
+    "fe80::1%eth0/128",
   ])("rejects invalid TRUSTED_PROXIES entry %j", (value) => {
     vi.stubEnv("TRUSTED_PROXIES", value)
     expect(() => config.trustedProxies).toThrow(/Invalid TRUSTED_PROXIES entry/)
