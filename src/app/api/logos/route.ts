@@ -2,7 +2,12 @@ import { NextResponse } from "next/server"
 import { z } from "zod"
 
 import { currentUser, requireUser } from "@/lib/auth"
-import { apiError, assertSameOrigin, HttpError } from "@/lib/http"
+import {
+  apiError,
+  assertSameOrigin,
+  HttpError,
+  readBodyBytes,
+} from "@/lib/http"
 import { validProjectName } from "@/lib/image-names"
 import { MAX_LOGO_BYTES } from "@/lib/logo-constants"
 import { changeLogo, normalizeLogo, readLogo } from "@/lib/logos"
@@ -55,34 +60,19 @@ export async function POST(request: Request) {
         "Maintainer or administrator access is required.",
       )
     const { kind, name } = target(request)
-    const length = request.headers.get("content-length")
-    if (length && (!/^\d+$/.test(length) || Number(length) > MAX_LOGO_BYTES))
-      throw new HttpError(413, "Choose a photo/logo no larger than 5 MiB.")
-    if (!request.body)
+    const bytes = await readBodyBytes(
+      request,
+      MAX_LOGO_BYTES,
+      "Choose a photo/logo no larger than 5 MiB.",
+    )
+    if (!bytes.length)
       throw new HttpError(400, "Choose a photo/logo to upload.")
-    const chunks: Buffer[] = []
-    let size = 0
-    const reader = request.body.getReader()
-    try {
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-        size += value.length
-        if (size > MAX_LOGO_BYTES) {
-          await reader.cancel()
-          throw new HttpError(413, "Choose a photo/logo no larger than 5 MiB.")
-        }
-        chunks.push(Buffer.from(value))
-      }
-    } finally {
-      reader.releaseLock()
-    }
     return NextResponse.json(
       await changeLogo(
         kind,
         name,
         await requireUser(),
-        await normalizeLogo(Buffer.concat(chunks)),
+        await normalizeLogo(bytes),
       ),
       { headers: { "Cache-Control": "no-store" } },
     )

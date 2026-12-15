@@ -88,6 +88,9 @@ dockyard.example.com {
         }
     }
     handle {
+        request_body {
+            max_size 8MB
+        }
         encode zstd gzip
         reverse_proxy 127.0.0.1:3100
     }
@@ -106,7 +109,6 @@ server {
     server_name dockyard.example.com;
     ssl_certificate /etc/nginx/tls/fullchain.pem;
     ssl_certificate_key /etc/nginx/tls/privkey.pem;
-    client_max_body_size 0;
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -117,9 +119,11 @@ server {
     proxy_send_timeout 900s;
 
     location ~ ^/v2(?:/|$) {
+        client_max_body_size 0;
         proxy_pass http://127.0.0.1:5100;
     }
     location / {
+        client_max_body_size 8m;
         proxy_pass http://127.0.0.1:3100;
     }
 }
@@ -131,7 +135,8 @@ The registry `proxy_pass` has **no URI suffix**, which is required in a regex lo
 
 - Preserve client `Authorization`, `Host`, `Origin`, and cookies where applicable.
 - Return `WWW-Authenticate`, `Docker-Distribution-Api-Version`, `Docker-Content-Digest`, `Location`, and range headers unchanged.
-- Allow GET, HEAD, POST, PATCH, PUT, and DELETE, streaming bodies and downloads without inappropriate buffering or small body limits.
+- Allow GET, HEAD, POST, PATCH, PUT, and DELETE, streaming `/v2` and `/v2/*` bodies and downloads without buffering or body-size limits so large OCI image layers upload reliably.
+- Cap request body size on web routes (for example, `8MB` / `8m`—strictly above Dockyard's 5 MiB photo/logo upload limit) to protect the web backend from oversized payloads without breaking logo uploads.
 - Do not insert Dockyard's privileged internal service token, registry admin credentials, or a proxy-generated authorization header into `/v2` requests.
 - Do not redirect Docker clients to an unrelated browser/SSO login page. Docker needs the registry challenge and its token endpoint.
 

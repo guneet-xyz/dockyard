@@ -5,7 +5,7 @@ import { z } from "zod"
 
 import { config } from "@/lib/config"
 import { auditEvents, projects, repositories } from "@/lib/db/schema"
-import { apiError, HttpError } from "@/lib/http"
+import { apiError, HttpError, readBodyText } from "@/lib/http"
 import { repositoryIdentity } from "@/lib/image-names"
 import { validRepositoryName } from "@/lib/permissions"
 import {
@@ -15,6 +15,8 @@ import {
 } from "@/lib/pull-counts"
 import { registryEventSchema } from "@/lib/registry-events"
 import { withImageResource } from "@/lib/resource-locks"
+
+const MAX_NOTIFICATION_BYTES = 1024 * 1024
 
 const eventSchema = z.object({
   events: z.array(registryEventSchema).max(500),
@@ -29,9 +31,11 @@ export async function POST(request: Request) {
     const actual = Buffer.from(request.headers.get("authorization") ?? "")
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
       throw new HttpError(401, "Unauthorized.")
-    const text = await request.text()
-    if (text.length > 1024 * 1024)
-      throw new HttpError(413, "Notification is too large.")
+    const text = await readBodyText(
+      request,
+      MAX_NOTIFICATION_BYTES,
+      "Notification is too large.",
+    )
     const { events } = eventSchema.parse(JSON.parse(text))
     let pulls = false
     for (const event of events) {

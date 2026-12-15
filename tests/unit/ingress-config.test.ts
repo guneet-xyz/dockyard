@@ -39,6 +39,24 @@ describe("environment-driven ingress configuration", () => {
     )
   })
 
+  it("caps request bodies on web routes above 5 MiB while leaving registry routes uncapped", async () => {
+    const { stdout } = await render()
+    const registryStart = stdout.indexOf("handle @registry {")
+    const webStart = stdout.indexOf("  handle {", registryStart)
+    const routesEnd = stdout.indexOf("\n}\n", webStart)
+    expect(registryStart).toBeGreaterThan(-1)
+    expect(webStart).toBeGreaterThan(registryStart)
+    expect(routesEnd).toBeGreaterThan(webStart)
+
+    const registryBlock = stdout.slice(registryStart, webStart)
+    const webBlock = stdout.slice(webStart, routesEnd)
+
+    expect(registryBlock).not.toContain("request_body")
+    expect(registryBlock).not.toContain("max_size")
+    expect(webBlock).toContain("request_body {")
+    expect(webBlock).toContain("max_size 8MB")
+  })
+
   it("accepts custom root HTTP/HTTPS endpoints and normalizes trailing slashes", async () => {
     const { stdout } = await render({
       WEB_UPSTREAM_URL: "https://ui.example.com:8443/",

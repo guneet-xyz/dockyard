@@ -3,6 +3,8 @@ import { ZodError } from "zod"
 
 import { config } from "./config"
 
+export const DEFAULT_JSON_BODY_BYTES = 16_384
+
 export class HttpError extends Error {
   constructor(
     public status: number,
@@ -35,9 +37,63 @@ export function apiError(error: unknown) {
   )
 }
 
-export async function jsonBody(request: Request) {
-  const text = await request.text()
-  if (text.length > 16384)
-    throw new HttpError(413, "Request body is too large.")
+function parseContentLength(value: string | null): number | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const length = Number(trimmed)
+  return Number.isFinite(length) ? length : null
+}
+
+export async function readBodyBytes(
+  request: Request,
+  maxBytes: number,
+  tooLargeMessage = "Request body is too large.",
+): Promise<Buffer> {
+  const declaredLength = parseContentLength(
+    request.headers.get("content-length"),
+  )
+  if (declaredLength !== null && declaredLength > maxBytes)
+    throw new HttpError(413, tooLargeMessage)
+  if (!request.body) return Buffer.alloc(0)
+  const chunks: Buffer[] = []
+  let totalBytes = 0
+  const reader = request.body.getReader()
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value?.byteLength) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new HttpError(413, tooLargeMessage)
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, totalBytes)
+}
+
+export async function readBodyText(
+  request: Request,
+  maxBytes: number,
+  tooLargeMessage = "Request body is too large.",
+): Promise<string> {
+  const bytes = await readBodyBytes(request, maxBytes, tooLargeMessage)
+  return new TextDecoder().decode(bytes)
+}
+
+export async function jsonBody(
+  request: Request,
+  maxBytes = DEFAULT_JSON_BODY_BYTES,
+) {
+  const text = await readBodyText(
+    request,
+    maxBytes,
+    "Request body is too large.",
+  )
   return JSON.parse(text)
 }
