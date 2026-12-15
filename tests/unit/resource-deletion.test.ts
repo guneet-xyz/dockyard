@@ -1,6 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { DatabaseExecutor } from "@/lib/db"
+import {
+  auditEvents,
+  projects,
+  repositories,
+  resourceLogos,
+} from "@/lib/db/schema"
+import { DELETION_LEASE_MS } from "@/lib/deletion-state"
 import { HttpError } from "@/lib/http"
 import {
   deleteImageRepository,
@@ -10,18 +17,20 @@ import {
 import type { SessionUser } from "@/lib/types"
 
 const mocks = vi.hoisted(() => ({
+  txActive: false,
+  txCount: 0,
   tags: vi.fn(),
   request: vi.fn(),
   deleteManifest: vi.fn(),
   listRepositories: vi.fn(),
   metadata: vi.fn(),
+  repositoryExists: vi.fn(),
   invalidateCatalog: vi.fn(),
   invalidatePopular: vi.fn(),
   transaction: vi.fn(),
-  txInsert: vi.fn(),
-  txExecute: vi.fn(),
   failureAudit: vi.fn(),
 }))
+
 vi.mock("@/lib/db", () => ({
   db: () => ({
     transaction: mocks.transaction,
@@ -38,22 +47,201 @@ vi.mock("@/lib/registry", () => ({
   invalidateRegistryCatalogCache: mocks.invalidateCatalog,
   repositoryPath: (name: string) => name,
   repositoryMetadata: mocks.metadata,
-  repositoryExists: vi.fn(),
+  repositoryExists: mocks.repositoryExists,
   listRepositories: mocks.listRepositories,
 }))
+
 const connection = {} as DatabaseExecutor
 const first = `sha256:${"a".repeat(64)}`
 const second = `sha256:${"b".repeat(64)}`
+const actor: SessionUser = {
+  id: "owner",
+  username: "maintainer",
+  name: "Maintainer",
+  role: "maintainer",
+  enabled: true,
+}
+
+type FakeProjectRow = {
+  name: string
+  description: string
+  visibility: "public" | "private"
+  deletedAt: Date | null
+  deletingAt: Date | null
+  updatedAt: Date
+}
+type FakeRepoRow = {
+  name: string
+  description: string
+  visibility: "public" | "private"
+  deletedAt: Date | null
+  deletingAt: Date | null
+  updatedAt: Date
+}
+
+function createFakeStore(initial?: {
+  projects?: FakeProjectRow[]
+  repositories?: FakeRepoRow[]
+}) {
+  const projectMap = new Map<string, FakeProjectRow>(
+    (initial?.projects ?? []).map((row) => [row.name, { ...row }]),
+  )
+  const repoMap = new Map<string, FakeRepoRow>(
+    (initial?.repositories ?? []).map((row) => [row.name, { ...row }]),
+  )
+  const audits: Record<string, unknown>[] = []
+  const deletedLogos: unknown[] = []
+
+  const makeTx = () => ({
+    execute: vi.fn().mockResolvedValue([]),
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => {
+          if (table === projects) {
+            const rows = [...projectMap.values()]
+            return Object.assign(Promise.resolve(rows), {
+              limit: async () => rows.slice(0, 1),
+            })
+          }
+          if (table === repositories) {
+            const rows = [...repoMap.values()].filter((r) => r.deletingAt)
+            return Object.assign(Promise.resolve(rows), {
+              limit: async () => [...repoMap.values()].slice(0, 1),
+            })
+          }
+          return Object.assign(Promise.resolve([]), {
+            limit: async () => [],
+          })
+        },
+      }),
+    }),
+    insert: (table: unknown) => ({
+      values: (values: Record<string, unknown>) => {
+        if (table === auditEvents) {
+          audits.push(values)
+          return Promise.resolve([])
+        }
+        return {
+          onConflictDoUpdate: async ({
+            set,
+          }: {
+            set: Record<string, unknown>
+          }) => {
+            const name = values.name as string
+            if (table === projects) {
+              const existing = projectMap.get(name)
+              if (existing) {
+                Object.assign(existing, set)
+              } else {
+                projectMap.set(name, {
+                  name,
+                  description: (values.description as string) ?? "",
+                  visibility:
+                    (values.visibility as "public" | "private") ?? "public",
+                  deletedAt: (values.deletedAt as Date | null) ?? null,
+                  deletingAt: (values.deletingAt as Date | null) ?? null,
+                  updatedAt: (values.updatedAt as Date) ?? new Date(),
+                })
+              }
+            } else if (table === repositories) {
+              const existing = repoMap.get(name)
+              if (existing) {
+                Object.assign(existing, set)
+              } else {
+                repoMap.set(name, {
+                  name,
+                  description: (values.description as string) ?? "",
+                  visibility:
+                    (values.visibility as "public" | "private") ?? "public",
+                  deletedAt: (values.deletedAt as Date | null) ?? null,
+                  deletingAt: (values.deletingAt as Date | null) ?? null,
+                  updatedAt: (values.updatedAt as Date) ?? new Date(),
+                })
+              }
+            }
+          },
+        }
+      },
+    }),
+    update: (table: unknown) => ({
+      set: (values: Record<string, unknown>) => ({
+        where: async () => {
+          if (table === projects) {
+            for (const row of projectMap.values()) Object.assign(row, values)
+          } else if (table === repositories) {
+            for (const row of repoMap.values()) Object.assign(row, values)
+          }
+        },
+      }),
+    }),
+    delete: (table: unknown) => ({
+      where: async () => {
+        if (table === resourceLogos) deletedLogos.push(table)
+      },
+    }),
+  })
+
+  mocks.transaction.mockImplementation(
+    async (callback: (tx: unknown) => Promise<unknown>) => {
+      mocks.txCount++
+      mocks.txActive = true
+      try {
+        return await callback(makeTx())
+      } finally {
+        mocks.txActive = false
+      }
+    },
+  )
+
+  mocks.metadata.mockImplementation(async (name: string) => {
+    const repo = repoMap.get(name)
+    const projectName = name.includes("/") ? name.split("/")[0] : null
+    const project = projectName ? projectMap.get(projectName) : undefined
+    const deletingAt =
+      repo?.deletingAt && project?.deletingAt
+        ? repo.deletingAt > project.deletingAt
+          ? repo.deletingAt
+          : project.deletingAt
+        : (repo?.deletingAt ?? project?.deletingAt ?? null)
+    return {
+      name,
+      projectName,
+      imageName: projectName ? name.slice(projectName.length + 1) : name,
+      legacy: false,
+      configured: Boolean(repo),
+      deleted: Boolean(repo?.deletedAt || project?.deletedAt),
+      deleting: Boolean(deletingAt),
+      deletingAt,
+      projectVisibility: project?.visibility ?? null,
+      visibility:
+        project?.visibility === "private"
+          ? "private"
+          : (repo?.visibility ?? project?.visibility ?? "public"),
+      description: repo?.description ?? "",
+      updatedAt: repo?.updatedAt?.toISOString() ?? null,
+    }
+  })
+
+  return { projectMap, repoMap, audits, deletedLogos }
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.txActive = false
+  mocks.txCount = 0
   mocks.tags.mockReset()
   mocks.request.mockReset()
   mocks.deleteManifest.mockReset()
   mocks.deleteManifest.mockResolvedValue(undefined)
   mocks.listRepositories.mockReset()
   mocks.metadata.mockReset()
+  mocks.repositoryExists.mockReset()
   mocks.transaction.mockReset()
   mocks.failureAudit.mockResolvedValue([])
+})
+
+afterEach(() => {
+  vi.useRealTimers()
 })
 
 describe("delete every tagged manifest in an image", () => {
@@ -168,63 +356,333 @@ describe("delete every tagged manifest in an image", () => {
     expect(mocks.invalidateCatalog).not.toHaveBeenCalled()
     expect(mocks.invalidatePopular).not.toHaveBeenCalled()
   })
+})
 
-  it("retains private project/image metadata on a partial project failure and audits the removed manifests", async () => {
-    const project = {
-      name: "team",
-      description: "Private project",
+describe("two-phase non-blocking deletion", () => {
+  it("runs zero Distribution HTTP calls inside any PostgreSQL transaction during deleteImageRepository", async () => {
+    const { repoMap, audits, deletedLogos } = createFakeStore({
+      repositories: [
+        {
+          name: "team/api",
+          description: "Private image",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+    })
+    mocks.tags.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      expect(repoMap.get("team/api")?.deletingAt).toBeInstanceOf(Date)
+      return mocks.tags.mock.calls.length === 1 ? ["latest"] : []
+    })
+    mocks.request.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      return new Response(null, { headers: { "Docker-Content-Digest": first } })
+    })
+    mocks.deleteManifest.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+    })
+
+    const result = await deleteImageRepository("team/api", actor)
+    expect(result).toEqual({ ok: true, deletedManifests: 1 })
+    expect(mocks.txCount).toBe(2) // Phase 1 + Phase 3
+    expect(repoMap.get("team/api")).toMatchObject({
       visibility: "private",
-      deletedAt: null,
-    }
-    const tx = {
-      execute: mocks.txExecute,
-      insert: mocks.txInsert,
-      select: () => ({
-        from: () => ({ where: () => ({ limit: async () => [project] }) }),
-      }),
-    }
-    mocks.transaction.mockImplementation(async (callback) => callback(tx))
-    mocks.txExecute.mockResolvedValue([])
-    mocks.listRepositories.mockResolvedValue([
-      { name: "team/a", projectName: "team" },
-      { name: "team/b", projectName: "team" },
+      deletingAt: null,
+    })
+    expect(repoMap.get("team/api")?.deletedAt).toBeInstanceOf(Date)
+    expect(deletedLogos).toHaveLength(1)
+    expect(audits).toEqual([
+      {
+        actor: "maintainer",
+        action: "repository.delete",
+        target: "team/api",
+        details: { deletedManifests: 1 },
+      },
     ])
+    expect(mocks.invalidateCatalog).toHaveBeenCalledWith("team/api")
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+  })
+
+  it("probes unconfigured images outside transactions and rejects missing ones with 404", async () => {
+    createFakeStore()
+    mocks.repositoryExists.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      return false
+    })
+
+    await expect(
+      deleteImageRepository("team/missing", actor),
+    ).rejects.toMatchObject({ status: 404 })
+    expect(mocks.repositoryExists).toHaveBeenCalledWith("team/missing")
+    expect(mocks.txCount).toBe(1)
+  })
+
+  it("runs zero Distribution HTTP calls inside any PostgreSQL transaction during deleteProject", async () => {
+    const { projectMap, repoMap, audits } = createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "Private project",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+    })
+    let listCall = 0
+    mocks.listRepositories.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      expect(projectMap.get("team")?.deletingAt).toBeInstanceOf(Date)
+      listCall++
+      return listCall === 1
+        ? [{ name: "team/a", projectName: "team", tagCount: 1 }]
+        : [{ name: "team/a", projectName: "team", tagCount: 0 }]
+    })
+    mocks.tags.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      return mocks.tags.mock.calls.length === 1 ? ["latest"] : []
+    })
+    mocks.request.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      return new Response(null, { headers: { "Docker-Content-Digest": first } })
+    })
+    mocks.deleteManifest.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+    })
+
+    const result = await deleteProject("team", actor)
+    expect(result).toEqual({ ok: true, deletedImages: 1, deletedManifests: 1 })
+    expect(mocks.txCount).toBe(2) // Phase 1 + Phase 3
+    expect(projectMap.get("team")).toMatchObject({
+      visibility: "private",
+      deletingAt: null,
+    })
+    expect(projectMap.get("team")?.deletedAt).toBeInstanceOf(Date)
+    expect(repoMap.get("team/a")?.deletedAt).toBeInstanceOf(Date)
+    expect(repoMap.get("team/a")?.deletingAt).toBeNull()
+    expect(audits).toEqual([
+      {
+        actor: "maintainer",
+        action: "project.delete",
+        target: "team",
+        details: { deletedImages: 1, deletedManifests: 1 },
+      },
+    ])
+    expect(mocks.invalidateCatalog).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+  })
+
+  it("retains private project/image metadata, clears deletingAt, and audits on a partial project failure", async () => {
+    const { projectMap, audits } = createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "Private project",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+    })
+    mocks.listRepositories.mockImplementation(async () => {
+      expect(mocks.txActive).toBe(false)
+      return [
+        { name: "team/a", projectName: "team" },
+        { name: "team/b", projectName: "team" },
+      ]
+    })
     mocks.tags
       .mockResolvedValueOnce(["latest"])
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce(["latest"])
+    mocks.request.mockImplementation(async (path: string) => {
+      expect(mocks.txActive).toBe(false)
+      return new Response(null, {
+        headers: {
+          "Docker-Content-Digest": path.includes("team/a/") ? first : second,
+        },
+      })
+    })
+    mocks.deleteManifest
+      .mockImplementationOnce(async () => {
+        expect(mocks.txActive).toBe(false)
+      })
+      .mockImplementationOnce(async () => {
+        expect(mocks.txActive).toBe(false)
+        throw new HttpError(503, "Unavailable")
+      })
+
+    await expect(deleteProject("team", actor)).rejects.toThrow(
+      "metadata and visibility were retained",
+    )
+    expect(projectMap.get("team")).toMatchObject({
+      visibility: "private",
+      deletedAt: null,
+      deletingAt: null,
+    })
+    expect(audits).toEqual([
+      {
+        actor: "maintainer",
+        action: "project.delete_failed",
+        target: "team",
+        details: { deletedManifests: 1 },
+      },
+    ])
+    expect(mocks.invalidateCatalog).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+  })
+
+  it("retains private image metadata, clears deletingAt, and audits on a partial image failure", async () => {
+    const { repoMap, audits } = createFakeStore({
+      repositories: [
+        {
+          name: "team/api",
+          description: "Private image",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: new Date(0),
+        },
+      ],
+    })
+    mocks.tags.mockResolvedValueOnce(["one", "two"])
     mocks.request.mockImplementation(
       async (path: string) =>
         new Response(null, {
           headers: {
-            "Docker-Content-Digest": path.includes("team/a/") ? first : second,
+            "Docker-Content-Digest": path.endsWith("one") ? first : second,
           },
         }),
     )
     mocks.deleteManifest
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new HttpError(503, "Unavailable"))
-    const actor: SessionUser = {
-      id: "owner",
-      username: "maintainer",
-      name: "Maintainer",
-      role: "maintainer",
-      enabled: true,
-    }
-    await expect(deleteProject("team", actor)).rejects.toThrow(
+
+    await expect(deleteImageRepository("team/api", actor)).rejects.toThrow(
       "metadata and visibility were retained",
     )
-    expect(mocks.txInsert).not.toHaveBeenCalled()
-    expect(mocks.listRepositories).toHaveBeenCalledWith(actor, tx, true, "team")
-    expect(mocks.metadata).not.toHaveBeenCalled()
-    expect(project).toMatchObject({ visibility: "private", deletedAt: null })
-    expect(mocks.failureAudit).toHaveBeenCalledWith({
-      actor: "maintainer",
-      action: "project.delete_failed",
-      target: "team",
-      details: { deletedManifests: 1 },
+    expect(repoMap.get("team/api")).toMatchObject({
+      visibility: "private",
+      deletedAt: null,
+      deletingAt: null,
     })
-    expect(mocks.invalidateCatalog).toHaveBeenCalledTimes(1)
+    expect(audits).toEqual([
+      {
+        actor: "maintainer",
+        action: "repository.delete_failed",
+        target: "team/api",
+        details: { deletedManifests: 1 },
+      },
+    ])
+    expect(mocks.invalidateCatalog).toHaveBeenCalledWith("team/api")
     expect(mocks.invalidatePopular).toHaveBeenCalledTimes(1)
+  })
+
+  it("rejects concurrent deletions with 409 while deletingAt is active", async () => {
+    const activeDeletingAt = new Date()
+    createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: activeDeletingAt,
+          updatedAt: activeDeletingAt,
+        },
+      ],
+      repositories: [
+        {
+          name: "team/api",
+          description: "",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: activeDeletingAt,
+        },
+      ],
+    })
+
+    await expect(deleteProject("team", actor)).rejects.toMatchObject({
+      status: 409,
+    })
+    await expect(
+      deleteImageRepository("team/api", actor),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(mocks.request).not.toHaveBeenCalled()
+    expect(mocks.listRepositories).not.toHaveBeenCalled()
+
+    // A child image mid-deletion also blocks concurrent project deletion.
+    createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "",
+          visibility: "public",
+          deletedAt: null,
+          deletingAt: null,
+          updatedAt: activeDeletingAt,
+        },
+      ],
+      repositories: [
+        {
+          name: "team/api",
+          description: "",
+          visibility: "public",
+          deletedAt: null,
+          deletingAt: activeDeletingAt,
+          updatedAt: activeDeletingAt,
+        },
+      ],
+    })
+    await expect(deleteProject("team", actor)).rejects.toMatchObject({
+      status: 409,
+    })
+  })
+
+  it("recovers cleanly when deletingAt is stale past the crash-recovery lease", async () => {
+    const staleAt = new Date(Date.now() - DELETION_LEASE_MS - 60_000)
+    const { projectMap, repoMap } = createFakeStore({
+      projects: [
+        {
+          name: "team",
+          description: "",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: staleAt,
+          updatedAt: staleAt,
+        },
+      ],
+      repositories: [
+        {
+          name: "other/api",
+          description: "",
+          visibility: "private",
+          deletedAt: null,
+          deletingAt: staleAt,
+          updatedAt: staleAt,
+        },
+      ],
+    })
+    mocks.listRepositories.mockResolvedValue([])
+    const projectResult = await deleteProject("team", actor)
+    expect(projectResult).toEqual({
+      ok: true,
+      deletedImages: 0,
+      deletedManifests: 0,
+    })
+    expect(projectMap.get("team")?.deletedAt).toBeInstanceOf(Date)
+    expect(projectMap.get("team")?.deletingAt).toBeNull()
+
+    mocks.tags.mockResolvedValue([])
+    const repoResult = await deleteImageRepository("other/api", actor)
+    expect(repoResult).toEqual({ ok: true, deletedManifests: 0 })
+    expect(repoMap.get("other/api")?.deletedAt).toBeInstanceOf(Date)
+    expect(repoMap.get("other/api")?.deletingAt).toBeNull()
   })
 })

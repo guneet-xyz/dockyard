@@ -7,7 +7,11 @@ import { db } from "@/lib/db"
 import { apiError, clientIp, HttpError } from "@/lib/http"
 import { validImageRepository } from "@/lib/image-names"
 import { allowedKeyActions } from "@/lib/key-permissions"
-import { allowedActions, validRepositoryName } from "@/lib/permissions"
+import {
+  allowedActions,
+  canWrite,
+  validRepositoryName,
+} from "@/lib/permissions"
 import { repositoryExists, repositoryMetadata } from "@/lib/registry"
 import {
   registryTokenExpiry,
@@ -52,26 +56,62 @@ export async function GET(request: Request) {
       .filter(Boolean)
     if (scopes.length > 50)
       throw new HttpError(400, "Too many requested scopes.")
+    const parsedScopes = scopes.map((scope) => {
+      const [type, name, rawActions, extra] = scope.split(":")
+      if (!name || !rawActions || extra)
+        throw new HttpError(400, "Invalid scope.")
+      return { type, name, requestedActions: rawActions.split(",") }
+    })
+    // Probe Distribution for unconfigured legacy push targets outside any DB transaction.
+    const legacyPushCandidates = [
+      ...new Set(
+        parsedScopes
+          .filter(
+            ({ type, name, requestedActions }) =>
+              type === "repository" &&
+              validRepositoryName(name) &&
+              !validImageRepository(name) &&
+              requestedActions.includes("push") &&
+              user !== null &&
+              canWrite(user),
+          )
+          .map(({ name }) => name),
+      ),
+    ]
+    const legacyExists = new Map<string, boolean>()
+    for (const name of legacyPushCandidates) {
+      const preMeta = await repositoryMetadata(name)
+      if (
+        preMeta.configured ||
+        preMeta.deleted ||
+        preMeta.deleting ||
+        preMeta.deletingAt
+      )
+        continue
+      const preliminary = key
+        ? allowedKeyActions(key.grants, user!.role, preMeta.visibility, name, [
+            "push",
+          ])
+        : allowedActions(user?.role ?? null, preMeta.visibility, ["push"])
+      if (preliminary.includes("push"))
+        legacyExists.set(name, await repositoryExists(name))
+    }
     const credentials = await db().transaction(async (tx) => {
       // Retain shared locks through signing, including multi-resource requests.
       // Deletion cannot commit between permission calculation and JWT issuance.
       const names = [
         ...new Set(
-          scopes
-            .map((scope) => scope.split(":"))
+          parsedScopes
             .filter(
-              ([type, name]) =>
-                type === "repository" && validRepositoryName(name ?? ""),
+              ({ type, name }) =>
+                type === "repository" && validRepositoryName(name),
             )
-            .map(([, name]) => name),
+            .map(({ name }) => name),
         ),
       ].sort()
       for (const name of names) await lockImageNamespace(tx, name, false)
       const access: RegistryAccess[] = []
-      for (const scope of scopes) {
-        const [type, name, rawActions, extra] = scope.split(":")
-        if (!name || !rawActions || extra)
-          throw new HttpError(400, "Invalid scope.")
+      for (const { type, name, requestedActions } of parsedScopes) {
         if (type === "repository" && validRepositoryName(name)) {
           const metadata = await repositoryMetadata(name, tx)
           let actions = key
@@ -80,19 +120,20 @@ export async function GET(request: Request) {
                 user!.role,
                 metadata.visibility,
                 name,
-                rawActions.split(","),
+                requestedActions,
               )
             : allowedActions(
                 user?.role ?? null,
                 metadata.visibility,
-                rawActions.split(","),
+                requestedActions,
               )
-          if (metadata.deleted) actions = []
+          if (metadata.deleted || metadata.deleting || metadata.deletingAt)
+            actions = []
           if (
             actions.includes("push") &&
             !validImageRepository(name) &&
             !metadata.configured &&
-            !(await repositoryExists(name))
+            !legacyExists.get(name)
           ) {
             actions = actions.filter(
               (action) => action !== "push" && action !== "delete",
@@ -108,9 +149,7 @@ export async function GET(request: Request) {
             type,
             name,
             actions:
-              !key &&
-              user?.role === "admin" &&
-              rawActions.split(",").includes("*")
+              !key && user?.role === "admin" && requestedActions.includes("*")
                 ? ["*"]
                 : [],
           })

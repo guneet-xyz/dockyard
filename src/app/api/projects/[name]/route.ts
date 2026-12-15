@@ -3,11 +3,12 @@ import { z } from "zod"
 
 import { audit, currentUser, requireUser } from "@/lib/auth"
 import { config } from "@/lib/config"
+import type { DatabaseExecutor } from "@/lib/db"
 import { projects } from "@/lib/db/schema"
 import { apiError, assertSameOrigin, HttpError, jsonBody } from "@/lib/http"
-import { canWrite } from "@/lib/permissions"
+import { canRead, canWrite } from "@/lib/permissions"
 import { invalidatePopularCache } from "@/lib/popular"
-import { readableProject } from "@/lib/projects"
+import { projectMetadata, readableProject } from "@/lib/projects"
 import { deleteProject } from "@/lib/resource-deletion"
 import { withProjectResource } from "@/lib/resource-locks"
 import { resourceSettingsSchema } from "@/lib/resource-settings"
@@ -43,16 +44,42 @@ export async function PATCH(request: Request, context: Context) {
       )
     const name = (await context.params).name
     const input = resourceSettingsSchema.parse(await jsonBody(request))
-    await withProjectResource(name, async (tx) => {
-      const current = await readableProject(name, user, tx)
+    let probedVisibility: "public" | "private" | null = null
+    const attempt = async (tx: DatabaseExecutor) => {
+      const metadata = await projectMetadata(name, tx)
+      if (metadata) {
+        if (metadata.deletedAt || !canRead(user, metadata.visibility))
+          throw new HttpError(404, "Project not found.")
+        if (metadata.deletingAt)
+          throw new HttpError(409, "This project is currently being deleted.")
+      } else if (!probedVisibility) {
+        return "needs-probe" as const
+      }
       await tx
         .insert(projects)
-        .values({ name, visibility: current.project.visibility, ...input })
+        .values({
+          name,
+          visibility:
+            metadata?.visibility ??
+            probedVisibility ??
+            config.defaultVisibility,
+          ...input,
+        })
         .onConflictDoUpdate({
           target: projects.name,
           set: { ...input, updatedAt: new Date() },
         })
-    })
+      return "updated" as const
+    }
+    const outcome = await withProjectResource(name, attempt)
+    if (outcome === "needs-probe") {
+      // Probe Distribution outside any PostgreSQL transaction or advisory lock.
+      const current = await readableProject(name, user)
+      probedVisibility = current.project.visibility
+      const retried = await withProjectResource(name, attempt)
+      if (retried === "needs-probe")
+        throw new HttpError(404, "Project not found.")
+    }
     invalidatePopularCache()
     await audit(user.username, "project.update", name, {
       visibility: input.visibility,

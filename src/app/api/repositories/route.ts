@@ -1,4 +1,4 @@
-import { eq, isNotNull } from "drizzle-orm"
+import { and, eq, isNotNull, isNull } from "drizzle-orm"
 import { NextResponse } from "next/server"
 import { z } from "zod"
 
@@ -61,6 +61,8 @@ export async function POST(request: Request) {
         .from(repositories)
         .where(eq(repositories.name, input.name))
         .limit(1)
+      if (previous?.deletingAt)
+        throw new HttpError(409, "This image is currently being deleted.")
       if (!validImageRepository(input.name) && !previous?.deletedAt)
         throw new HttpError(
           400,
@@ -76,6 +78,8 @@ export async function POST(request: Request) {
           .from(projects)
           .where(eq(projects.name, projectName))
           .limit(1)
+        if (project.deletingAt)
+          throw new HttpError(409, "This project is currently being deleted.")
         if (project.deletedAt)
           throw new HttpError(
             409,
@@ -95,10 +99,14 @@ export async function POST(request: Request) {
           set: {
             ...input,
             deletedAt: null,
+            deletingAt: null,
             updatedAt: new Date(),
             pullCountsResetAt: new Date(),
           },
-          setWhere: isNotNull(repositories.deletedAt),
+          setWhere: and(
+            isNotNull(repositories.deletedAt),
+            isNull(repositories.deletingAt),
+          ),
         })
         .returning()
       if (image && previous?.deletedAt)

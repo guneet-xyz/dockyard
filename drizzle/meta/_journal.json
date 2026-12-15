@@ -71,6 +71,13 @@
       "when": 1797311081879,
       "tag": "0009_pretty_wasp",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797312010350,
+      "tag": "0010_silky_vertigo",
+      "breakpoints": true
     }
   ]
 }

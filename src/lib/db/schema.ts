@@ -56,6 +56,7 @@ export const projects = pgTable("projects", {
     .notNull()
     .defaultNow(),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  deletingAt: timestamp("deleting_at", { withTimezone: true }),
   pullCountsResetAt: timestamp("pull_counts_reset_at", { withTimezone: true }),
 })
 
@@ -89,6 +90,7 @@ export const repositories = pgTable("repositories", {
     .notNull()
     .defaultNow(),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  deletingAt: timestamp("deleting_at", { withTimezone: true }),
   pullCountsResetAt: timestamp("pull_counts_reset_at", { withTimezone: true }),
 })
 

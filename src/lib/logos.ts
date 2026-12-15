@@ -116,6 +116,12 @@ export async function changeLogo(
 ) {
   if (!user.enabled || !canWrite(user))
     throw new HttpError(403, "Maintainer or administrator access is required.")
+  let probedProject: {
+    description: string
+    visibility: "public" | "private"
+  } | null = null
+  let probedImageExists = false
+
   const change = async (tx: DatabaseExecutor) => {
     const [actor] = await tx
       .select({ enabled: users.enabled, role: users.role })
@@ -130,24 +136,25 @@ export async function changeLogo(
     if (kind === "project") {
       const metadata = await projectMetadata(name, tx)
       if (metadata?.deletedAt) throw new HttpError(404, "Project not found.")
+      if (metadata?.deletingAt)
+        throw new HttpError(409, "This project is currently being deleted.")
       if (!metadata) {
-        const current = await readableProject(name, user, tx)
+        if (!probedProject) return null
         await tx
           .insert(projects)
           .values({
             name,
-            description: current.project.description,
-            visibility: current.project.visibility,
+            description: probedProject.description,
+            visibility: probedProject.visibility,
           })
           .onConflictDoNothing()
       }
     } else {
       const current = await repositoryMetadata(name, tx)
-      if (
-        current.deleted ||
-        (!current.configured && !(await repositoryExists(name)))
-      )
-        throw new HttpError(404, "Image not found.")
+      if (current.deleted) throw new HttpError(404, "Image not found.")
+      if (current.deleting || current.deletingAt)
+        throw new HttpError(409, "This image is currently being deleted.")
+      if (!current.configured && !probedImageExists) return null
       await tx
         .insert(repositories)
         .values({
@@ -176,10 +183,33 @@ export async function changeLogo(
     })
     return { ok: true, logoUrl: logo ? logoUrl(kind, name, logo.digest) : null }
   }
-  const result =
+
+  const run = () =>
     kind === "project"
-      ? await withProjectResource(name, change)
-      : await withImageResource(name, change)
+      ? withProjectResource(name, change)
+      : withImageResource(name, change)
+
+  let result = await run()
+  if (result === null) {
+    // Probe Distribution outside any PostgreSQL transaction or advisory lock.
+    if (kind === "project") {
+      const current = await readableProject(name, user)
+      probedProject = {
+        description: current.project.description,
+        visibility: current.project.visibility,
+      }
+    } else {
+      if (!(await repositoryExists(name)))
+        throw new HttpError(404, "Image not found.")
+      probedImageExists = true
+    }
+    result = await run()
+    if (result === null)
+      throw new HttpError(
+        404,
+        kind === "project" ? "Project not found." : "Image not found.",
+      )
+  }
   invalidatePopularCache()
   return result
 }

@@ -86,6 +86,8 @@ export async function PATCH(request: Request, context: Context) {
     const input = resourceSettingsSchema.parse(await jsonBody(request))
     await withImageResource(name, async (tx) => {
       const current = await readableRepository(name, user, tx)
+      if (current.deleting || current.deletingAt)
+        throw new HttpError(409, "This image is currently being deleted.")
       if (
         current.projectVisibility === "private" &&
         input.visibility === "public"
@@ -136,10 +138,16 @@ export async function DELETE(request: Request, context: Context) {
         headers: { "Cache-Control": "no-store" },
       })
     }
-    await withImageResource(name, async (tx) => {
-      await readableRepository(name, user, tx)
-      await deleteManifest(name, input.digest)
-    })
+    await withImageResource(
+      name,
+      async (tx) => {
+        const current = await readableRepository(name, user, tx)
+        if (current.deleting || current.deletingAt)
+          throw new HttpError(409, "This image is currently being deleted.")
+      },
+      false,
+    )
+    await deleteManifest(name, input.digest)
     invalidateRegistryCatalogCache(name)
     invalidatePopularCache()
     await audit(user.username, "image.delete", name, { digest: input.digest })
