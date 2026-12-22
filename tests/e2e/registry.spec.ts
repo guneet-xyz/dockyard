@@ -46,6 +46,12 @@ test("guest can browse without login and has no write controls", async ({
   ]) {
     expect((await page.request.get(href!)).status()).toBe(200)
   }
+  const logo = page
+    .getByRole("complementary")
+    .getByRole("link", { name: "dockyard. Container registry", exact: true })
+    .locator("img")
+  await expect(logo).toHaveAttribute("src", "/favicon.svg")
+  await expect(logo).not.toHaveJSProperty("naturalWidth", 0)
   await expect(page.getByText("Guest access", { exact: true })).toBeVisible()
   await expect(
     page.getByRole("navigation", { name: "Administration", exact: true }),
