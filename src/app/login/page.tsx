@@ -4,7 +4,6 @@ import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft,
   ArrowRight,
-  Container,
   Eye,
   EyeOff,
   Globe2,
@@ -16,6 +15,7 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
 
+import { LoginIllustration } from "@/components/login-illustration"
 import { Logo } from "@/components/logo"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -49,12 +49,8 @@ export default function LoginPage() {
           <Logo />
         </Link>
         <div className="relative mx-auto max-w-md">
-          <div className="relative mx-auto mb-12 flex size-40 items-center justify-center rounded-[30px] border border-primary/20 bg-primary/5 shadow-[0_0_90px_#6ce9ba08]">
-            <div className="absolute -inset-5 rounded-[40px] border border-primary/5" />
-            <Container className="size-20 text-primary" strokeWidth={1} />
-            <span className="absolute -right-3 -bottom-3 flex size-12 items-center justify-center rounded-xl border border-primary/20 bg-[#12271e]">
-              <ShieldCheck className="size-6 text-primary" />
-            </span>
+          <div className="relative mx-auto mb-12 size-40">
+            <LoginIllustration className="absolute -inset-5 size-50" />
           </div>
           <h2 className="text-4xl leading-tight font-semibold tracking-tight">
             Built by you.
