@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/guneet-xyz/dockyard/compare/v0.5.0...v0.5.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* match the in-app logo to the new favicon ([#40](https://github.com/guneet-xyz/dockyard/issues/40)) ([a9f9e38](https://github.com/guneet-xyz/dockyard/commit/a9f9e383c3be3dbae52f0400e6ad23f3b0c8103b))
+* match the login illustration to the new logo ([#43](https://github.com/guneet-xyz/dockyard/issues/43)) ([f48695f](https://github.com/guneet-xyz/dockyard/commit/f48695fb45dff6a2127951bede0cd5eb2572c054))
+
 ## [0.5.0](https://github.com/guneet-xyz/dockyard/compare/v0.4.2...v0.5.0) (2026-12-15)
 
 
