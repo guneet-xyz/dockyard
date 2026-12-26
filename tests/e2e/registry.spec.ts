@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import sharp from "sharp"
 
 test("guest can browse without login and has no write controls", async ({
@@ -578,13 +578,9 @@ test("automation key can be rotated, downloaded once, and revoked", async ({
   ).toBeVisible()
 })
 
-test("automation key expiry can be extended with or without a new secret", async ({
-  page,
-}) => {
-  test.skip(
-    !process.env.TEST_ADMIN_PASSWORD,
-    "Set TEST_ADMIN_PASSWORD to enable key browser checks",
-  )
+const day = 24 * 60 * 60 * 1000
+
+async function setUpKeys(page: Page) {
   const base = process.env.TEST_APP_URL ?? "http://localhost:3000"
   const headers = { Origin: new URL(base).origin }
   const login = await page.request.post(`${base}/api/auth/login`, {
@@ -631,16 +627,27 @@ test("automation key expiry can be extended with or without a new secret", async
         },
       )
     ).status()
-  const day = 24 * 60 * 60 * 1000
+  const metadata = async (id: string) => {
+    const { keys } = await (await page.request.get(`${base}/api/keys`)).json()
+    return keys.find((key: { id: string }) => key.id === id)
+  }
+  return { suffix, createKey, authenticates, metadata }
+}
+
+test("automation key expiry can be extended with or without a new secret", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.TEST_ADMIN_PASSWORD,
+    "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+  )
+  const { suffix, createKey, authenticates, metadata } = await setUpKeys(page)
   const permanent = await createKey(`extend-permanent-${suffix}`, null)
   const expired = await createKey(`extend-expired-${suffix}`, 2000)
   const key = await createKey(`extend-active-${suffix}`, 40 * day)
 
   await expect
-    .poll(async () => {
-      const { keys } = await (await page.request.get(`${base}/api/keys`)).json()
-      return keys.find(({ id }: { id: string }) => id === expired.id).status
-    })
+    .poll(async () => (await metadata(expired.id)).status)
     .toBe("Expired")
   await page.goto("/keys")
   await page.getByLabel("Search keys", { exact: true }).fill(suffix)
@@ -659,6 +666,8 @@ test("automation key expiry can be extended with or without a new secret", async
   await expect(page.getByRole("menuitem", { name: "Revoke" })).toBeVisible()
   await expect(extendItem).toHaveCount(0)
   await page.keyboard.press("Escape")
+  // The menu returns focus after it closes; focusing another key first would race.
+  await expect(actionsFor(permanent)).toBeFocused()
 
   // Extend without rotating, using only the keyboard.
   await actionsFor(key).focus()
@@ -755,6 +764,7 @@ test("automation key expiry can be extended with or without a new secret", async
     page.getByText("Extension temporarily blocked for test", { exact: true }),
   ).toBeVisible()
   await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole("alert")).toHaveCount(0)
   await expect(page.getByLabel("Key secret", { exact: true })).toHaveCount(0)
   await page.unroute(`**/api/keys/${expired.id}/extend`)
   await dialog.getByRole("button", { name: "Extend and rotate" }).click()
@@ -783,6 +793,215 @@ test("automation key expiry can be extended with or without a new secret", async
   await expect(
     page.getByText(/Expiry changed from .+ to Never\. Secret rotated\./),
   ).toHaveCount(1)
+})
+
+for (const { duration, rotate, expired, message, placeholder } of [
+  {
+    duration: "1 year",
+    rotate: false,
+    expired: false,
+    message:
+      "The expiry may already have changed. Check the current expiry before trying again.",
+    placeholder: "Choose a new expiration",
+  },
+  {
+    duration: "1 year",
+    rotate: true,
+    expired: false,
+    message:
+      "The key may already have a new secret, and the old one may have stopped working. Close this and use Rotate to get a new secret.",
+    placeholder: "Choose a new expiration",
+  },
+  {
+    duration: "No expiration",
+    rotate: true,
+    expired: false,
+    message:
+      "The key may already have a new secret, and the old one may have stopped working. Close this and use Rotate to get a new secret.",
+    placeholder: "Nothing to extend",
+  },
+  {
+    duration: "1 year",
+    rotate: true,
+    expired: true,
+    message:
+      "The key may already have a new secret, and the old one stays blocked. Close this and use Rotate to get a new secret.",
+    placeholder: "Choose a new expiration",
+  },
+])
+  test(`lost reply after extending ${expired ? "an expired" : "a"} key to ${duration} ${rotate ? "with" : "without"} rotation asks before trying again`, async ({
+    page,
+  }) => {
+    test.skip(
+      !process.env.TEST_ADMIN_PASSWORD,
+      "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+    )
+    const { suffix, createKey, authenticates, metadata } = await setUpKeys(page)
+    const key = await createKey(
+      `extend-lost-${suffix}`,
+      expired ? 1500 : 5 * day,
+    )
+    if (expired)
+      await expect
+        .poll(async () => (await metadata(key.id)).status)
+        .toBe("Expired")
+    await page.goto("/keys")
+    await page.getByLabel("Search keys", { exact: true }).fill(key.name)
+    const actions = page.getByRole("button", {
+      name: `Actions for ${key.name}`,
+      exact: true,
+    })
+    await actions.click()
+    await page.getByRole("menuitem", { name: "Extend expiry" }).click()
+    const dialog = page.getByRole("dialog", { name: "Extend expiry" })
+    const select = dialog.getByRole("combobox", { name: "New expiration" })
+    const submit = dialog.getByRole("button", {
+      name: rotate ? "Extend and rotate" : "Extend expiry",
+    })
+    const currentExpiry = dialog.getByRole("definition").first()
+    const previousExpiry = await currentExpiry.innerText()
+    await select.click()
+    await page.getByRole("option", { name: duration, exact: true }).click()
+    if (rotate)
+      await dialog
+        .getByRole("radio", { name: "Also rotate the secret" })
+        .check()
+
+    // The server commits, but the browser never gets the reply.
+    let requests = 0
+    await page.route(`**/api/keys/${key.id}/extend`, async (route) => {
+      requests++
+      await route.fetch()
+      await route.abort()
+    })
+    await submit.click()
+    await expect(currentExpiry).not.toHaveText(previousExpiry)
+    const saved = await metadata(key.id)
+    if (duration === "No expiration") expect(saved.expiresAt).toBeNull()
+    else
+      expect(
+        Math.abs(new Date(saved.expiresAt).getTime() - Date.now() - 365 * day),
+      ).toBeLessThan(60000)
+
+    // Soft with short waits, so one run reports every way this can go wrong.
+    const alert = dialog.getByRole("alert")
+    const soon = { timeout: 1500 }
+    const listedExpiry = await currentExpiry.innerText()
+    await expect.soft(select).toHaveText(placeholder, soon)
+    await expect.soft(submit).toBeDisabled(soon)
+    await expect.soft(alert).toBeFocused(soon)
+    // Neither a second click nor a direct form submission may send anything.
+    await submit.click({ force: true })
+    await page.waitForTimeout(500)
+    await dialog
+      .locator("form")
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit())
+    await page.waitForTimeout(500)
+    expect.soft(requests, "requests sent").toBe(1)
+    expect
+      .soft((await metadata(key.id)).expiresAt, "expiry after a second click")
+      .toBe(saved.expiresAt)
+    await expect.soft(alert).toContainText("No reply from Dockyard.", soon)
+    await expect.soft(alert).toContainText(message, soon)
+    await expect
+      .soft(alert)
+      .toContainText(`Current expiry: ${listedExpiry}`, soon)
+    expect
+      .soft(await authenticates(key.username, key.secret))
+      .toBe(rotate ? 401 : 200)
+    if (test.info().errors.length) return
+
+    if (placeholder === "Choose a new expiration") {
+      await expect(submit).toBeDisabled()
+      await select.click()
+      await expect(
+        page.getByRole("option", { name: "1 year", exact: true }),
+      ).toBeDisabled()
+      await page
+        .getByRole("option", { name: "No expiration", exact: true })
+        .click()
+      await expect(submit).toBeEnabled()
+      await expect(alert).toBeVisible()
+    }
+    await dialog.getByRole("button", { name: "Cancel" }).click()
+    await expect(dialog).toHaveCount(0)
+    if (!rotate) return
+
+    // Following the advice gives a working secret.
+    await actions.click()
+    await page.getByRole("menuitem", { name: "Rotate", exact: true }).click()
+    await page.getByRole("button", { name: "Rotate key", exact: true }).click()
+    const secret = await page
+      .getByLabel("Key secret", { exact: true })
+      .inputValue()
+    expect(await authenticates(key.username, secret)).toBe(200)
+  })
+
+test("unsaved extensions with no usable reply can be tried again", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.TEST_ADMIN_PASSWORD,
+    "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+  )
+  const { suffix, createKey, authenticates, metadata } = await setUpKeys(page)
+  const expired = await createKey(`extend-unsaved-expired-${suffix}`, 1500)
+  const active = await createKey(`extend-unsaved-active-${suffix}`, 5 * day)
+  await expect
+    .poll(async () => (await metadata(expired.id)).status)
+    .toBe("Expired")
+  await page.goto("/keys")
+  await page.getByLabel("Search keys", { exact: true }).fill(suffix)
+  const dialog = page.getByRole("dialog", { name: "Extend expiry" })
+  const alert = dialog.getByRole("alert")
+  const select = dialog.getByRole("combobox", { name: "New expiration" })
+  const submit = dialog.getByRole("button", { name: "Extend and rotate" })
+  const open = async (key: { name: string }) => {
+    await page
+      .getByRole("button", { name: `Actions for ${key.name}`, exact: true })
+      .click()
+    await page.getByRole("menuitem", { name: "Extend expiry" }).click()
+  }
+
+  // Dropped before it reaches the server. The key list cannot be refreshed yet.
+  await open(expired)
+  await page.route(`**/api/keys/${expired.id}/extend`, (route) => route.abort())
+  await page.route("**/api/keys", (route) => route.abort())
+  await submit.click()
+  await expect(alert).toContainText("Checking the current expiry…")
+  await expect(submit).toBeDisabled()
+  await page.unroute("**/api/keys")
+  await expect(alert).toContainText(
+    "The key is still expired, so the change was probably not saved. Try again to get a new secret.",
+  )
+  await expect(select).toContainText("90 days")
+  await page.unroute(`**/api/keys/${expired.id}/extend`)
+  await submit.click()
+  const renewed = await page
+    .getByLabel("Key secret", { exact: true })
+    .inputValue()
+  expect(await authenticates(expired.username, renewed)).toBe(200)
+  await page
+    .getByRole("button", { name: "I saved the secret", exact: true })
+    .click()
+
+  // A proxy error page is not a usable reply either.
+  await open(active)
+  await dialog.getByRole("radio", { name: "Also rotate the secret" }).check()
+  await page.route(`**/api/keys/${active.id}/extend`, (route) =>
+    route.fulfill({
+      status: 502,
+      contentType: "text/html",
+      body: "<h1>Bad gateway</h1>",
+    }),
+  )
+  await submit.click()
+  await expect(alert).toContainText(
+    "The expiry has not changed, so you can try again. If the old secret has stopped working, close this and use Rotate to get a new secret.",
+  )
+  await expect(select).toContainText("90 days")
+  await expect(submit).toBeEnabled()
+  expect(await authenticates(active.username, active.secret)).toBe(200)
 })
 
 test("image and project deletion require typed confirmation, survive errors, and stay deleted", async ({

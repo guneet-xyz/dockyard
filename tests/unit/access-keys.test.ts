@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  assertExpiryAllowed,
   assertKeyRotatable,
   generateKeyCredentials,
   hashKeySecret,
@@ -140,6 +141,19 @@ describe("key credentials and expiry", () => {
     expect(registryTokenExpiry(new Date(2000 * 1000), 1000)).toBe(1300)
   })
 
+  it("allows a day beyond one year, so a fast browser clock can still choose it", () => {
+    const now = new Date("2026-12-26T12:00:00Z").getTime()
+    const day = 24 * 60 * 60 * 1000
+    const minute = 60 * 1000
+    for (const lifetime of [365 * day, 365 * day + 5 * minute, 366 * day])
+      expect(() =>
+        assertExpiryAllowed(new Date(now + lifetime), now),
+      ).not.toThrow()
+    expect(() =>
+      assertExpiryAllowed(new Date(now + 366 * day + 1), now),
+    ).toThrow("within one year")
+  })
+
   it("rotates a secret without changing the key identity", () => {
     const original = generateKeyCredentials()
     const replacement = generateKeyCredentials(original.id)
@@ -161,7 +175,9 @@ describe("key credentials and expiry", () => {
     ).toThrow("Revoked keys")
     expect(() =>
       assertKeyRotatable({ ...active, expiresAt: new Date(1000) }, 1000),
-    ).toThrow("Expired keys")
+    ).toThrow(
+      "Expired keys cannot be rotated. Extend the key with a new secret, or create a new key.",
+    )
     expect(() =>
       assertKeyRotatable({ ...active, expiresAt: new Date(1500) }, 1000),
     ).toThrow("Expired keys")

@@ -95,6 +95,8 @@ An **expired** key can be extended only with a new secret, so an old secret neve
 
 Extending without rotating does not clear failed sign-in lockouts; rotating does. If two people change a key at the same time, a later expiry is never shortened and a revoked key stays revoked.
 
+If the dialog says **No reply from Dockyard**, the change may already be saved. Check the current expiry it shows before trying again. If you were also rotating, the old secret may have stopped working and the new one was never shown: close the dialog and use **Rotate** to get another secret. If the key is still expired, extend it again instead.
+
 ### Rotate a key
 
 To rotate an active key in place:

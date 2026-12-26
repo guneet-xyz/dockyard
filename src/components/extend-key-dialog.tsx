@@ -2,10 +2,10 @@
 
 import { useQueryClient } from "@tanstack/react-query"
 import { AlertTriangle, CalendarClock, Loader2 } from "lucide-react"
-import { useId, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
-import { api } from "@/lib/api-client"
+import { api, ApiError } from "@/lib/api-client"
 import {
   expiryFor,
   formatExpiry,
@@ -82,13 +82,71 @@ function SecretChoice({
   )
 }
 
+type LostReply = {
+  // When the key list was last loaded before the failure.
+  listedAt: number
+  error: string
+  rotate: boolean
+  wasExpired: boolean
+  previousExpiresAt: string | null
+}
+
+// Shown when a request may or may not have been saved.
+function LostReplyMessage({
+  lost,
+  keyInfo,
+  refreshed,
+}: {
+  lost: LostReply
+  keyInfo: AccessKeyInfo
+  refreshed: boolean
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => ref.current?.focus(), [lost.listedAt])
+  const unchanged = refreshed && keyInfo.expiresAt === lost.previousExpiresAt
+  function advice() {
+    if (!lost.rotate)
+      return "The expiry may already have changed. Check the current expiry before trying again."
+    if (refreshed && keyInfo.status === "Expired")
+      return "The key is still expired, so the change was probably not saved. Try again to get a new secret."
+    if (lost.wasExpired)
+      return refreshed
+        ? "The key may already have a new secret, and the old one stays blocked. Close this and use Rotate to get a new secret."
+        : "The key may already have a new secret, and the old one stays blocked."
+    if (unchanged)
+      return "The expiry has not changed, so you can try again. If the old secret has stopped working, close this and use Rotate to get a new secret."
+    return "The key may already have a new secret, and the old one may have stopped working. Close this and use Rotate to get a new secret."
+  }
+  return (
+    <div
+      ref={ref}
+      role="alert"
+      tabIndex={-1}
+      className="flex items-start gap-2 rounded-lg border border-amber-300/40 bg-amber-300/5 p-3 text-xs leading-relaxed text-amber-300 outline-none"
+    >
+      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+      <div className="space-y-1">
+        <p className="font-medium">{lost.error}</p>
+        <p>{advice()}</p>
+        <p>
+          {refreshed
+            ? `Current expiry: ${formatExpiry(keyInfo.expiresAt)}`
+            : "Checking the current expiry…"}
+        </p>
+      </div>
+    </div>
+  )
+}
+
 export function ExtendKeyDialog({
   keyInfo,
+  refreshedAt,
   onClose,
   onCloseAutoFocus,
   onRotated,
 }: {
   keyInfo: AccessKeyInfo
+  refreshedAt: number
   onClose: () => void
   onCloseAutoFocus: (event: Event) => void
   onRotated: (credentials: KeyCredentials) => void
@@ -96,9 +154,16 @@ export function ExtendKeyDialog({
   const client = useQueryClient()
   // Fixed while the dialog is open, so the date shown is exactly the date sent.
   const [openedAt] = useState(() => Date.now())
-  const [chosen, setChosen] = useState<KeyDuration>("90")
+  const [chosen, setChosen] = useState<KeyDuration | null>(() => {
+    const available = KEY_DURATIONS.map((option) => option.value).filter(
+      (value) => isLaterExpiry(expiryFor(value, openedAt), keyInfo.expiresAt),
+    )
+    return available.includes("90") ? "90" : (available[0] ?? null)
+  })
   const [rotateChosen, setRotateChosen] = useState(false)
   const [pending, setPending] = useState(false)
+  const [lost, setLost] = useState<LostReply | null>(null)
+  const refreshed = lost !== null && refreshedAt > lost.listedAt
   const expired = keyInfo.status === "Expired"
   const rotate = expired || rotateChosen
   const options = KEY_DURATIONS.map((option) => {
@@ -109,12 +174,18 @@ export function ExtendKeyDialog({
       available: isLaterExpiry(expiresAt, keyInfo.expiresAt),
     }
   })
-  const selected =
-    options.find((option) => option.value === chosen && option.available) ??
-    options.find((option) => option.available)
+  const selected = options.find(
+    (option) => option.value === chosen && option.available,
+  )
+  const extendable = options.some((option) => option.available)
+  // Never fall back to another duration: only the user may choose a longer one.
+  if (chosen && !selected) setChosen(null)
+  const blocked = pending || !selected || (lost !== null && !refreshed)
   async function extend() {
-    if (!selected || pending) return
+    if (blocked || !selected) return
     setPending(true)
+    // Keep this choice if a refresh shows that the key is no longer expired.
+    setRotateChosen(rotate)
     try {
       // As with creation, keep one-time secrets out of React Query caches/storage.
       const extended = await api<KeyCredentials>(
@@ -129,10 +200,28 @@ export function ExtendKeyDialog({
         onRotated(extended)
         toast.success("Key extended and rotated. Update your CI secret now.")
       } else {
-        toast.success("Expiry extended. The current secret keeps working.")
+        toast.success(
+          lost?.rotate
+            ? "Expiry extended. If the old secret has stopped working, use Rotate."
+            : "Expiry extended. The current secret keeps working.",
+        )
       }
     } catch (error) {
-      toast.error((error as Error).message)
+      if (error instanceof ApiError && error.status < 500)
+        toast.error(error.message)
+      else
+        // Compare with the state before the first uncertain request, so a later
+        // one cannot hide that the secret may already have changed.
+        setLost({
+          listedAt: client.getQueryState(["keys"])?.dataUpdatedAt ?? 0,
+          error:
+            error instanceof ApiError
+              ? error.message
+              : "No reply from Dockyard.",
+          rotate: rotate || Boolean(lost?.rotate),
+          wasExpired: lost?.wasExpired ?? expired,
+          previousExpiresAt: lost?.previousExpiresAt ?? keyInfo.expiresAt,
+        })
     } finally {
       setPending(false)
       client.invalidateQueries({ queryKey: ["keys"] })
@@ -168,13 +257,17 @@ export function ExtendKeyDialog({
             <Select
               value={selected?.value ?? ""}
               onValueChange={(value) => setChosen(value as KeyDuration)}
-              disabled={pending || !selected}
+              disabled={pending || !extendable}
             >
               <SelectTrigger
                 id="extend-expiry"
                 aria-describedby="extend-expiry-help"
               >
-                <SelectValue placeholder="Nothing to extend" />
+                <SelectValue
+                  placeholder={
+                    extendable ? "Choose a new expiration" : "Nothing to extend"
+                  }
+                />
               </SelectTrigger>
               <SelectContent>
                 {options.map((option) => (
@@ -192,11 +285,13 @@ export function ExtendKeyDialog({
               id="extend-expiry-help"
               className="text-xs leading-relaxed text-muted-foreground"
             >
-              {!selected
+              {!extendable
                 ? "This key does not expire, so there is nothing to extend."
-                : options.every((option) => option.available)
-                  ? "Counted from now, not from the current expiry."
-                  : "Counted from now. Choices that end before the current expiry are unavailable."}
+                : !selected
+                  ? "Your earlier choice would not extend the current expiry. Choose again."
+                  : options.every((option) => option.available)
+                    ? "Counted from now, not from the current expiry."
+                    : "Counted from now. Choices that end before the current expiry are unavailable."}
             </p>
           </div>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg border bg-background/40 p-3 text-xs">
@@ -223,7 +318,9 @@ export function ExtendKeyDialog({
             >
               {expired
                 ? "Not available because this key has expired. Its old secret must not start working again."
-                : "Only the date changes. Pipelines using this key keep working."}
+                : lost?.rotate
+                  ? "Only the date changes. This does not bring back a secret that has stopped working."
+                  : "Only the date changes. Pipelines using this key keep working."}
             </SecretChoice>
             <SecretChoice
               title="Also rotate the secret"
@@ -235,7 +332,7 @@ export function ExtendKeyDialog({
             </SecretChoice>
           </fieldset>
           <div aria-live="polite">
-            {rotate && (
+            {rotate && !lost?.rotate && (
               <p className="flex items-start gap-2 text-xs leading-relaxed text-amber-300">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                 {expired
@@ -244,6 +341,13 @@ export function ExtendKeyDialog({
               </p>
             )}
           </div>
+          {lost && (
+            <LostReplyMessage
+              lost={lost}
+              keyInfo={keyInfo}
+              refreshed={refreshed}
+            />
+          )}
           <DialogFooter>
             <Button
               type="button"
@@ -253,7 +357,7 @@ export function ExtendKeyDialog({
             >
               Cancel
             </Button>
-            <Button type="submit" disabled={pending || !selected}>
+            <Button type="submit" disabled={blocked}>
               {pending ? (
                 <Loader2 className="animate-spin" />
               ) : (

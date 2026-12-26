@@ -93,7 +93,7 @@ export function assertKeyRotatable(
   if (keyExpired(key.expiresAt, now))
     throw new HttpError(
       409,
-      "Expired keys cannot be rotated. Create a new key.",
+      "Expired keys cannot be rotated. Extend the key with a new secret, or create a new key.",
     )
   if (!key.ownerEnabled)
     throw new HttpError(

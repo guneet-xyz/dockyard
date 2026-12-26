@@ -909,6 +909,7 @@ function KeysView() {
         <ExtendKeyDialog
           key={extending.id}
           keyInfo={extending}
+          refreshedAt={query.dataUpdatedAt}
           onClose={() => setExtendingId(null)}
           onCloseAutoFocus={(event) => focusKeyActions(event, extending.id)}
           onRotated={setRotatedCredentials}
