@@ -19,6 +19,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { api } from "@/lib/api-client"
+import { formatExpiry } from "@/lib/key-expiry"
 import type { AuditEvent } from "@/lib/types"
 import { timeAgo } from "@/lib/utils"
 
@@ -43,6 +44,7 @@ const labels: Record<string, string> = {
   "key.create": "Created automation key",
   "key.revoke": "Revoked automation key",
   "key.rotate": "Rotated automation key",
+  "key.extend": "Extended automation key",
 }
 
 function ActivityView() {
@@ -134,6 +136,16 @@ function ActivityView() {
                     </TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {event.target}
+                      {event.extension && (
+                        <p className="mt-1 min-w-60 font-sans">
+                          Expiry changed from{" "}
+                          {formatExpiry(event.extension.previousExpiresAt)} to{" "}
+                          {formatExpiry(event.extension.expiresAt)}.{" "}
+                          {event.extension.rotated
+                            ? "Secret rotated."
+                            : "Secret unchanged."}
+                        </p>
+                      )}
                     </TableCell>
                     <TableCell
                       className="text-xs whitespace-nowrap text-muted-foreground"

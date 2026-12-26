@@ -25,9 +25,11 @@ import { Label } from "./ui/label"
 export function KeyCredentialsDialog({
   credentials,
   onClose,
+  onCloseAutoFocus,
 }: {
   credentials: KeyCredentials
   onClose: () => void
+  onCloseAutoFocus?: (event: Event) => void
 }) {
   const [showSecret, setShowSecret] = useState(false)
   function download() {
@@ -54,7 +56,10 @@ export function KeyCredentialsDialog({
         if (!value) onClose()
       }}
     >
-      <DialogContent className="max-h-[90dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto">
+      <DialogContent
+        className="max-h-[90dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>Save your key secret</DialogTitle>
           <DialogDescription>

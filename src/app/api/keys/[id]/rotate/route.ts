@@ -1,13 +1,17 @@
-import { and, eq } from "drizzle-orm"
+import { eq } from "drizzle-orm"
 import { NextResponse } from "next/server"
 import { z } from "zod"
 
-import { assertKeyRotatable, generateKeyCredentials } from "@/lib/access-keys"
+import {
+  assertKeyRotatable,
+  generateKeyCredentials,
+  lockManagedKey,
+} from "@/lib/access-keys"
 import { clearSubjectCredentialAttempts, requireUser } from "@/lib/auth"
 import { config } from "@/lib/config"
 import { db } from "@/lib/db"
-import { accessKeys, auditEvents, users } from "@/lib/db/schema"
-import { apiError, assertSameOrigin, HttpError } from "@/lib/http"
+import { accessKeys, auditEvents } from "@/lib/db/schema"
+import { apiError, assertSameOrigin } from "@/lib/http"
 
 export async function POST(
   request: Request,
@@ -22,23 +26,9 @@ export async function POST(
       .toLowerCase()
     const credentials = await db().transaction(async (tx) => {
       // Serialize rotation with revocation and owner disablement; never revive an inactive key.
-      const [row] = await tx
-        .select({ key: accessKeys, ownerEnabled: users.enabled })
-        .from(accessKeys)
-        .innerJoin(users, eq(users.id, accessKeys.ownerId))
-        .where(
-          and(
-            eq(accessKeys.id, id),
-            actor.role === "admin"
-              ? undefined
-              : eq(accessKeys.ownerId, actor.id),
-          ),
-        )
-        .limit(1)
-        .for("update")
-      if (!row) throw new HttpError(404, "Key not found.")
-      assertKeyRotatable({ ...row.key, ownerEnabled: row.ownerEnabled })
-      const rotated = generateKeyCredentials(row.key.id)
+      const key = await lockManagedKey(tx, id, actor)
+      assertKeyRotatable(key)
+      const rotated = generateKeyCredentials(key.id)
       const rotatedAt = new Date()
       await tx
         .update(accessKeys)
@@ -48,10 +38,10 @@ export async function POST(
       await tx.insert(auditEvents).values({
         actor: actor.username,
         action: "key.rotate",
-        target: row.key.name,
+        target: key.name,
         details: {
           keyId: id,
-          ownerId: row.key.ownerId,
+          ownerId: key.ownerId,
           rotatedAt: rotatedAt.toISOString(),
         },
       })
@@ -59,9 +49,9 @@ export async function POST(
         id,
         username: rotated.username,
         secret: rotated.secret,
-        name: row.key.name,
-        grants: row.key.grants,
-        expiresAt: row.key.expiresAt,
+        name: key.name,
+        grants: key.grants,
+        expiresAt: key.expiresAt,
         registryHost: config.registryHost,
       }
     })

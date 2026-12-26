@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangle,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   KeyRound,
@@ -19,6 +20,7 @@ import Link from "next/link"
 import { useId, useState } from "react"
 import { toast } from "sonner"
 
+import { ExtendKeyDialog } from "@/components/extend-key-dialog"
 import { KeyCredentialsDialog } from "@/components/key-credentials-dialog"
 import { CopyButton, ErrorState, TableSkeleton } from "@/components/shared"
 import { Badge } from "@/components/ui/badge"
@@ -60,6 +62,12 @@ import { useProjects } from "@/hooks/use-projects"
 import { useRepositories } from "@/hooks/use-repositories"
 import { useSession } from "@/hooks/use-session"
 import { api } from "@/lib/api-client"
+import {
+  canExtend,
+  expiryFor,
+  KEY_DURATIONS,
+  type KeyDuration,
+} from "@/lib/key-expiry"
 import type { KeyCredentials } from "@/lib/key-export"
 import {
   expiresSoon,
@@ -84,7 +92,7 @@ function CreateKey({ canWrite }: { canWrite: boolean }) {
   const [open, setOpen] = useState(false)
   const [pending, setPending] = useState(false)
   const [name, setName] = useState("")
-  const [days, setDays] = useState("90")
+  const [days, setDays] = useState<KeyDuration>("90")
   const [grants, setGrants] = useState<KeyGrant[]>([
     { type: "image", target: "", actions: ["pull"] },
   ])
@@ -123,12 +131,7 @@ function CreateKey({ canWrite }: { canWrite: boolean }) {
         body: JSON.stringify({
           name,
           grants,
-          expiresAt:
-            days === "never"
-              ? null
-              : new Date(
-                  Date.now() + Number(days) * 24 * 60 * 60 * 1000,
-                ).toISOString(),
+          expiresAt: expiryFor(days),
         }),
       })
       setOpen(false)
@@ -185,15 +188,19 @@ function CreateKey({ canWrite }: { canWrite: boolean }) {
             </div>
             <div className="space-y-2">
               <Label htmlFor="key-expiry">Expiration</Label>
-              <Select value={days} onValueChange={setDays}>
+              <Select
+                value={days}
+                onValueChange={(value) => setDays(value as KeyDuration)}
+              >
                 <SelectTrigger id="key-expiry">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="30">30 days</SelectItem>
-                  <SelectItem value="90">90 days (recommended)</SelectItem>
-                  <SelectItem value="365">1 year</SelectItem>
-                  <SelectItem value="never">No expiration</SelectItem>
+                  {KEY_DURATIONS.map((duration) => (
+                    <SelectItem key={duration.value} value={duration.value}>
+                      {duration.label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>
@@ -453,6 +460,17 @@ const statuses: AccessKeyInfo["status"][] = [
   "Owner disabled",
 ]
 
+// The menu item that opened the dialog is gone by the time the dialog closes.
+function focusKeyActions(event: Event, id: string) {
+  const actions = document.querySelector<HTMLElement>(
+    `[data-key-id="${id}"] [aria-haspopup="menu"]`,
+  )
+  // After a rotation, the one-time secret dialog already holds the focus.
+  if (!actions || document.querySelector('[role="dialog"]')) return
+  event.preventDefault()
+  actions.focus()
+}
+
 function KeysView() {
   const session = useSession()
   const client = useQueryClient()
@@ -468,6 +486,7 @@ function KeysView() {
   const [page, setPage] = useState(1)
   const [revoking, setRevoking] = useState<AccessKeyInfo | null>(null)
   const [rotating, setRotating] = useState<AccessKeyInfo | null>(null)
+  const [extendingId, setExtendingId] = useState<string | null>(null)
   const [rotationPending, setRotationPending] = useState(false)
   const [rotatedCredentials, setRotatedCredentials] =
     useState<KeyCredentials | null>(null)
@@ -503,6 +522,8 @@ function KeysView() {
   })
   const viewerId = session.data?.user?.id
   const all = query.data?.keys ?? []
+  // Follows refetches, so a key that expires meanwhile asks for a new secret.
+  const extending = all.find((key) => key.id === extendingId)
   const keyOwners = owners(all)
   // Admins see every user's keys; the owner column and filter only help then.
   const showOwners = Boolean(
@@ -782,6 +803,14 @@ function KeysView() {
                                 Rotate
                               </DropdownMenuItem>
                             )}
+                            {canExtend(key) && (
+                              <DropdownMenuItem
+                                onSelect={() => setExtendingId(key.id)}
+                              >
+                                <CalendarClock />
+                                Extend expiry
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem
                               className="text-red-400 focus:text-red-400"
                               onSelect={() => setRevoking(key)}
@@ -876,10 +905,22 @@ function KeysView() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {extending && (
+        <ExtendKeyDialog
+          key={extending.id}
+          keyInfo={extending}
+          onClose={() => setExtendingId(null)}
+          onCloseAutoFocus={(event) => focusKeyActions(event, extending.id)}
+          onRotated={setRotatedCredentials}
+        />
+      )}
       {rotatedCredentials && (
         <KeyCredentialsDialog
           credentials={rotatedCredentials}
           onClose={() => setRotatedCredentials(null)}
+          onCloseAutoFocus={(event) =>
+            focusKeyActions(event, rotatedCredentials.id)
+          }
         />
       )}
       <Dialog

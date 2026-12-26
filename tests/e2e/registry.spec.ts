@@ -578,6 +578,213 @@ test("automation key can be rotated, downloaded once, and revoked", async ({
   ).toBeVisible()
 })
 
+test("automation key expiry can be extended with or without a new secret", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.TEST_ADMIN_PASSWORD,
+    "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+  )
+  const base = process.env.TEST_APP_URL ?? "http://localhost:3000"
+  const headers = { Origin: new URL(base).origin }
+  const login = await page.request.post(`${base}/api/auth/login`, {
+    headers,
+    data: {
+      username: process.env.TEST_ADMIN_USERNAME ?? "admin",
+      password: process.env.TEST_ADMIN_PASSWORD!,
+    },
+  })
+  expect(login.status()).toBe(200)
+  const suffix = Date.now().toString(36)
+  const project = `extend-browser-${suffix}`
+  expect(
+    (
+      await page.request.post(`${base}/api/projects`, {
+        headers,
+        data: { name: project, visibility: "public" },
+      })
+    ).status(),
+  ).toBe(201)
+  const createKey = async (name: string, lifetime: number | null) => {
+    const response = await page.request.post(`${base}/api/keys`, {
+      headers,
+      data: {
+        name,
+        grants: [{ type: "project", target: project, actions: ["pull"] }],
+        expiresAt:
+          lifetime === null
+            ? null
+            : new Date(Date.now() + lifetime).toISOString(),
+      },
+    })
+    expect(response.status()).toBe(201)
+    return response.json()
+  }
+  const authenticates = async (username: string, secret: string) =>
+    (
+      await page.request.get(
+        `${base}/api/registry/token?service=dockyard-registry`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(`${username}:${secret}`).toString("base64")}`,
+          },
+        },
+      )
+    ).status()
+  const day = 24 * 60 * 60 * 1000
+  const permanent = await createKey(`extend-permanent-${suffix}`, null)
+  const expired = await createKey(`extend-expired-${suffix}`, 2000)
+  const key = await createKey(`extend-active-${suffix}`, 40 * day)
+
+  await expect
+    .poll(async () => {
+      const { keys } = await (await page.request.get(`${base}/api/keys`)).json()
+      return keys.find(({ id }: { id: string }) => id === expired.id).status
+    })
+    .toBe("Expired")
+  await page.goto("/keys")
+  await page.getByLabel("Search keys", { exact: true }).fill(suffix)
+  const actionsFor = ({ name }: { name: string }) =>
+    page.getByRole("button", { name: `Actions for ${name}`, exact: true })
+  const extendItem = page.getByRole("menuitem", {
+    name: "Extend expiry",
+    exact: true,
+  })
+  const dialog = page.getByRole("dialog", { name: "Extend expiry" })
+  const keep = dialog.getByRole("radio", { name: "Keep the current secret" })
+  const rotate = dialog.getByRole("radio", { name: "Also rotate the secret" })
+  const duration = dialog.getByRole("combobox", { name: "New expiration" })
+
+  await actionsFor(permanent).click()
+  await expect(page.getByRole("menuitem", { name: "Revoke" })).toBeVisible()
+  await expect(extendItem).toHaveCount(0)
+  await page.keyboard.press("Escape")
+
+  // Extend without rotating, using only the keyboard.
+  await actionsFor(key).focus()
+  await page.keyboard.press("Enter")
+  await expect(extendItem).toBeVisible()
+  await page.keyboard.press("ArrowDown")
+  await expect(extendItem).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(dialog).toBeVisible()
+  await expect(keep).toBeChecked()
+  await expect(duration).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(
+    page.getByRole("option", { name: "30 days", exact: true }),
+  ).toBeDisabled()
+  await page.getByRole("option", { name: "1 year", exact: true }).press("Enter")
+  await expect(duration).toContainText("1 year")
+  await expect(dialog).toContainText(
+    "before the current expiry are unavailable",
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(
+    await dialog.evaluate((element) => {
+      const { left, right } = element.getBoundingClientRect()
+      return (
+        left >= 0 &&
+        right <= window.innerWidth &&
+        element.scrollWidth <= element.clientWidth + 1
+      )
+    }),
+  ).toBe(true)
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  const extending = page.waitForResponse(`**/api/keys/${key.id}/extend`)
+  await dialog.getByRole("button", { name: "Extend expiry" }).press("Enter")
+  const extended = await (await extending).json()
+  expect(extended).not.toHaveProperty("secret")
+  expect(
+    Math.abs(new Date(extended.expiresAt).getTime() - Date.now() - 365 * day),
+  ).toBeLessThan(60000)
+  await expect(dialog).toHaveCount(0)
+  await expect(
+    page.getByText("Expiry extended. The current secret keeps working.", {
+      exact: true,
+    }),
+  ).toBeVisible()
+  await expect(page.getByLabel("Key secret", { exact: true })).toHaveCount(0)
+  await expect(actionsFor(key)).toBeFocused()
+  expect(await authenticates(key.username, key.secret)).toBe(200)
+
+  // Extend and rotate in one request.
+  await actionsFor(key).click()
+  await extendItem.click()
+  await expect(duration).toContainText("1 year")
+  await duration.click()
+  await page.getByRole("option", { name: "No expiration", exact: true }).click()
+  await rotate.check()
+  await expect(dialog).toContainText("old secret stops working immediately")
+  await dialog.getByRole("button", { name: "Extend and rotate" }).click()
+  await expect(
+    page.getByRole("heading", { name: "Save your key secret" }),
+  ).toBeVisible()
+  const replacement = await page
+    .getByLabel("Key secret", { exact: true })
+    .inputValue()
+  expect(replacement !== key.secret).toBe(true)
+  await page
+    .getByRole("button", { name: "I saved the secret", exact: true })
+    .click()
+  await expect(
+    page
+      .locator(`tr[data-key-id="${key.id}"]`)
+      .getByText("Never", { exact: true })
+      .last(),
+  ).toBeVisible()
+  await expect(actionsFor(key)).toBeFocused()
+  expect(await authenticates(key.username, key.secret)).toBe(401)
+  expect(await authenticates(key.username, replacement)).toBe(200)
+
+  // An expired key can only be extended with a new secret.
+  await actionsFor(expired).click()
+  await extendItem.click()
+  await expect(keep).toBeDisabled()
+  await expect(rotate).toBeChecked()
+  await expect(dialog).toContainText("because this key has expired")
+  // A failed request must not show credentials or silently close the dialog.
+  await page.route(`**/api/keys/${expired.id}/extend`, (route) =>
+    route.fulfill({
+      status: 409,
+      json: { error: "Extension temporarily blocked for test" },
+    }),
+  )
+  await dialog.getByRole("button", { name: "Extend and rotate" }).click()
+  await expect(
+    page.getByText("Extension temporarily blocked for test", { exact: true }),
+  ).toBeVisible()
+  await expect(dialog).toBeVisible()
+  await expect(page.getByLabel("Key secret", { exact: true })).toHaveCount(0)
+  await page.unroute(`**/api/keys/${expired.id}/extend`)
+  await dialog.getByRole("button", { name: "Extend and rotate" }).click()
+  const renewed = await page
+    .getByLabel("Key secret", { exact: true })
+    .inputValue()
+  await page
+    .getByRole("button", { name: "I saved the secret", exact: true })
+    .click()
+  await expect(
+    page
+      .locator(`tr[data-key-id="${expired.id}"]`)
+      .getByText("Active", { exact: true }),
+  ).toBeVisible()
+  expect(await authenticates(expired.username, expired.secret)).toBe(401)
+  expect(await authenticates(expired.username, renewed)).toBe(200)
+
+  await page.goto("/activity")
+  await page.getByLabel("Search activity", { exact: true }).fill(key.name)
+  await expect(
+    page.getByText("Extended automation key", { exact: true }),
+  ).toHaveCount(2)
+  await expect(
+    page.getByText(/Expiry changed from .+ Secret unchanged\./),
+  ).toHaveCount(1)
+  await expect(
+    page.getByText(/Expiry changed from .+ to Never\. Secret rotated\./),
+  ).toHaveCount(1)
+})
+
 test("image and project deletion require typed confirmation, survive errors, and stay deleted", async ({
   page,
 }) => {

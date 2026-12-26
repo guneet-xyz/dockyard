@@ -7,7 +7,7 @@ import {
 import { and, eq, isNull } from "drizzle-orm"
 
 import { consumeCredentialAttempt, resetCredentialAttempts } from "./auth"
-import { db } from "./db"
+import { db, type DatabaseExecutor } from "./db"
 import { accessKeys, users } from "./db/schema"
 import { HttpError } from "./http"
 import type { KeyGrant, SessionUser } from "./types"
@@ -35,6 +35,48 @@ export function generateKeyCredentials(id: string = randomUUID()) {
   }
 }
 
+function keyExpired(expiresAt: Date | null, now: number) {
+  return Boolean(
+    expiresAt &&
+    Math.floor(expiresAt.getTime() / 1000) <= Math.floor(now / 1000),
+  )
+}
+
+// Locks the key and its owner so changes serialize with revocation, rotation,
+// extension, and owner disablement. Other users' keys look missing.
+export async function lockManagedKey(
+  tx: Pick<DatabaseExecutor, "select">,
+  id: string,
+  actor: SessionUser,
+) {
+  const [row] = await tx
+    .select({ key: accessKeys, ownerEnabled: users.enabled })
+    .from(accessKeys)
+    .innerJoin(users, eq(users.id, accessKeys.ownerId))
+    .where(
+      and(
+        eq(accessKeys.id, id),
+        actor.role === "admin" ? undefined : eq(accessKeys.ownerId, actor.id),
+      ),
+    )
+    .limit(1)
+    .for("update")
+  if (!row) throw new HttpError(404, "Key not found.")
+  return { ...row.key, ownerEnabled: row.ownerEnabled }
+}
+
+export function assertExpiryAllowed(expiresAt: Date | null, now = Date.now()) {
+  if (
+    expiresAt &&
+    (expiresAt.getTime() <= now + 1000 ||
+      expiresAt.getTime() > now + 366 * 24 * 60 * 60 * 1000)
+  )
+    throw new HttpError(
+      400,
+      "Expiry must be in the future and within one year.",
+    )
+}
+
 export function assertKeyRotatable(
   key: {
     revokedAt: Date | null
@@ -48,10 +90,7 @@ export function assertKeyRotatable(
       409,
       "Revoked keys cannot be rotated. Create a new key.",
     )
-  if (
-    key.expiresAt &&
-    Math.floor(key.expiresAt.getTime() / 1000) <= Math.floor(now / 1000)
-  )
+  if (keyExpired(key.expiresAt, now))
     throw new HttpError(
       409,
       "Expired keys cannot be rotated. Create a new key.",
@@ -60,6 +99,44 @@ export function assertKeyRotatable(
     throw new HttpError(
       409,
       "Keys belonging to a disabled owner cannot be rotated.",
+    )
+}
+
+export function assertKeyExtendable(
+  key: {
+    revokedAt: Date | null
+    expiresAt: Date | null
+    ownerEnabled: boolean
+  },
+  change: { expiresAt: Date | null; rotate: boolean },
+  now = Date.now(),
+) {
+  if (key.revokedAt)
+    throw new HttpError(
+      409,
+      "Revoked keys cannot be extended. Create a new key.",
+    )
+  if (!key.ownerEnabled)
+    throw new HttpError(
+      409,
+      "Keys belonging to a disabled owner cannot be extended.",
+    )
+  if (!key.expiresAt)
+    throw new HttpError(
+      409,
+      "This key does not expire, so there is nothing to extend.",
+    )
+  // Otherwise a secret that already stopped working would become valid again.
+  if (!change.rotate && keyExpired(key.expiresAt, now))
+    throw new HttpError(
+      409,
+      "This key has expired. Extend it with a new secret instead.",
+    )
+  assertExpiryAllowed(change.expiresAt, now)
+  if (change.expiresAt && change.expiresAt.getTime() <= key.expiresAt.getTime())
+    throw new HttpError(
+      409,
+      "The new expiry must be later than the current one.",
     )
 }
 

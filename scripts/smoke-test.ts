@@ -899,6 +899,212 @@ async function main() {
     409,
     "Expired keys cannot rotate",
   )
+  const inDays = (days: number) =>
+    new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+  const extend = (
+    key: { id: string },
+    expiresAt: string | null,
+    rotate: boolean,
+    cookie: string | undefined = maintainerCookie,
+    origin = app,
+  ) =>
+    browser(
+      `/api/keys/${key.id}/extend`,
+      "POST",
+      { expiresAt, rotate },
+      cookie,
+      origin,
+    )
+  const keyMetadata = async (key: { id: string }) =>
+    (
+      await check(
+        await browser("/api/keys", "GET", undefined, maintainerCookie),
+        200,
+        "Key metadata for extension",
+      )
+    ).keys.find((item: { id: string }) => item.id === key.id)
+  const extendedKey = await check(
+    await browser(
+      "/api/keys",
+      "POST",
+      {
+        name: `extended-${suffix}`,
+        grants: [{ type: "image", target: repo, actions: ["pull"] }],
+        expiresAt: inDays(5),
+      },
+      maintainerCookie,
+    ),
+    201,
+    "Create key to extend",
+  )
+  await check(
+    await fetch(`${app}/api/keys/${extendedKey.id}/extend`, {
+      method: "POST",
+      headers: {
+        Origin: app,
+        "Content-Type": "application/json",
+        Authorization: `Basic ${Buffer.from(`${extendedKey.username}:${extendedKey.secret}`).toString("base64")}`,
+      },
+      body: JSON.stringify({ expiresAt: null, rotate: false }),
+    }),
+    401,
+    "Keys cannot extend themselves",
+  )
+  await check(
+    await extend(extendedKey, inDays(30), false, viewerCookie),
+    404,
+    "Other users cannot extend keys",
+  )
+  await check(
+    await extend(
+      extendedKey,
+      inDays(30),
+      false,
+      maintainerCookie,
+      "http://evil.example",
+    ),
+    403,
+    "Cross-origin extension blocked",
+  )
+  await check(
+    await extend(extendedKey, inDays(2), false),
+    409,
+    "Extension cannot shorten expiry",
+  )
+  await token(
+    `repository:${repo}:pull`,
+    extendedKey.username,
+    extendedKey.secret,
+  )
+  const beforeExtension = await keyMetadata(extendedKey)
+  const plainExpiry = inDays(30)
+  const plainResponse = await extend(extendedKey, plainExpiry, false)
+  assert.equal(plainResponse.headers.get("cache-control"), "no-store")
+  const plainExtension = await check(
+    plainResponse,
+    200,
+    "Owner extends key without rotating",
+  )
+  assert.ok(!("secret" in plainExtension) && !("secretHash" in plainExtension))
+  assert.deepEqual(
+    { ...plainExtension, secret: undefined },
+    { ...extendedKey, secret: undefined, expiresAt: plainExpiry },
+  )
+  assert.deepEqual(await keyMetadata(extendedKey), {
+    ...beforeExtension,
+    expiresAt: plainExpiry,
+  })
+  assertions += 4
+  await token(
+    `repository:${repo}:pull`,
+    extendedKey.username,
+    extendedKey.secret,
+  )
+  const rotatedExpiry = inDays(90)
+  const extendedAndRotated = await check(
+    await extend(extendedKey, rotatedExpiry, true, adminCookie),
+    200,
+    "Admin extends and rotates another user's key",
+  )
+  assert.deepEqual(
+    { ...extendedAndRotated, secret: undefined },
+    { ...extendedKey, secret: undefined, expiresAt: rotatedExpiry },
+  )
+  assert.ok(extendedAndRotated.secret !== extendedKey.secret)
+  const rotatedExtension = await keyMetadata(extendedKey)
+  assert.equal(rotatedExtension.expiresAt, rotatedExpiry)
+  assert.ok(rotatedExtension.rotatedAt)
+  assertions += 4
+  await rejectedKey(
+    extendedKey.username,
+    extendedKey.secret,
+    "Old secret rejected after extending with rotation",
+  )
+  await token(
+    `repository:${repo}:pull`,
+    extendedKey.username,
+    extendedAndRotated.secret,
+  )
+  const racingExtensions = await Promise.all([
+    extend(extendedKey, inDays(200), false),
+    extend(extendedKey, inDays(300), false),
+  ])
+  assert.ok([200, 409].includes(racingExtensions[0].status))
+  await check(racingExtensions[1], 200, "Longest concurrent extension commits")
+  assert.ok(
+    (await keyMetadata(extendedKey)).expiresAt > inDays(299),
+    "A concurrent extension must not shorten a newer expiry",
+  )
+  const extensionRace = await Promise.all([
+    extend(extendedKey, null, true),
+    browser(`/api/keys/${extendedKey.id}`, "DELETE", undefined, adminCookie),
+  ])
+  assert.ok([200, 409].includes(extensionRace[0].status))
+  await check(extensionRace[1], 200, "Revocation commits during extension")
+  assert.equal((await keyMetadata(extendedKey)).status, "Revoked")
+  assertions += 4
+  const racedSecret =
+    extensionRace[0].status === 200
+      ? (await extensionRace[0].json()).secret
+      : extendedAndRotated.secret
+  await rejectedKey(
+    extendedKey.username,
+    racedSecret,
+    "Concurrent extension cannot revive a revoked key",
+  )
+  await check(
+    await extend(extendedKey, null, true),
+    409,
+    "Revoked keys cannot be extended",
+  )
+  await check(
+    await extend(expiringKey, inDays(30), false),
+    409,
+    "Expired keys cannot be extended without a new secret",
+  )
+  const renewedKey = await check(
+    await extend(expiringKey, inDays(30), true),
+    200,
+    "Expired key extended with a new secret",
+  )
+  await rejectedKey(
+    expiringKey.username,
+    expiringKey.secret,
+    "Extending an expired key does not revive its old secret",
+  )
+  await token(`repository:${repo}:pull`, renewedKey.username, renewedKey.secret)
+  const extensionActivity = await check(
+    await browser("/api/activity", "GET", undefined, adminCookie),
+    200,
+    "Admin audit log after extension",
+  )
+  const extensionEvents = extensionActivity.events.filter(
+    (event: { action: string; target: string }) =>
+      event.action === "key.extend" && event.target === extendedKey.name,
+  )
+  for (const [previousExpiresAt, expiresAt, rotated] of [
+    [extendedKey.expiresAt, plainExpiry, false],
+    [plainExpiry, rotatedExpiry, true],
+  ])
+    assert.ok(
+      extensionEvents.some(
+        ({ extension }: { extension: Record<string, unknown> }) =>
+          extension.previousExpiresAt === previousExpiresAt &&
+          extension.expiresAt === expiresAt &&
+          extension.rotated === rotated,
+      ),
+      "Audit log shows both dates and whether the secret changed",
+    )
+  assert.ok(
+    ![
+      extendedKey.secret,
+      extendedAndRotated.secret,
+      racedSecret,
+      renewedKey.secret,
+    ].some((secret) => JSON.stringify(extensionActivity).includes(secret)),
+    "Audit log never contains secrets",
+  )
+  assertions += 3
   await check(
     await browser(`/api/keys/${adminKey.id}`, "DELETE", {}, adminCookie),
     200,
@@ -2781,6 +2987,11 @@ async function main() {
     ),
     409,
     "Disabled owner's key cannot rotate even for admin",
+  )
+  await check(
+    await extend(imageKey, null, true, adminCookie),
+    409,
+    "Disabled owner's key cannot be extended even by admin",
   )
   await check(
     await browser(
