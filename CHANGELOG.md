@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/guneet-xyz/dockyard/compare/v0.5.1...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* extend automation key expiry with optional rotation ([#46](https://github.com/guneet-xyz/dockyard/issues/46)) ([beac64a](https://github.com/guneet-xyz/dockyard/commit/beac64a6a9c0dd3b2bcce6ae9915dc302b3688ef))
+
 ## [0.5.1](https://github.com/guneet-xyz/dockyard/compare/v0.5.0...v0.5.1) (2026-12-22)
 
 
