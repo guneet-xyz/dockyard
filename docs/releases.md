@@ -65,7 +65,14 @@ These are the only tags. Version tags always carry the `v` prefix; no unprefixed
 
 **Images are published only from releases.** A push to `main` that does not create a release runs only Release Please (and CI dispatch for its release PR); nothing is built, tested for publication, or pushed.
 
-Tags published under earlier rules stay in the registry and are not retagged or deleted: unprefixed versions such as `0.1.0`, `0.2.0`, and `0.2`, plus `edge` and `sha-<commit>` tags from former development builds of `main`. `edge` and `sha-…` are no longer updated, so do not use them.
+Only the latest 2 versions of each Dockyard image are sure to stay on `cr.guneet.dev`. Older ones can be deleted at any time. If you pin a version, upgrade before it is removed, or [build that version](deployment/build.md) from its Git tag.
+
+- A version is a full release such as `v1.2.3`. The latest 2 are the 2 highest version numbers.
+- An alias such as `v1.2` is deleted together with the version it points to. The image that `latest` points to always stays.
+- Pinning a digest does not keep an old image available. If you build the version yourself, its digest will be different.
+- Tags from before `v0.3.0` can be deleted too: unprefixed versions such as `0.2.0`, plus `edge` and `sha-<commit>`. Do not use them.
+
+This applies only to Dockyard's own images on `cr.guneet.dev`. Dockyard does not delete old versions from your registry.
 
 ## How images are built, tested, and tagged
 
