@@ -637,6 +637,8 @@ async function setUpKeys(page: Page) {
 test("automation key expiry can be extended with or without a new secret", async ({
   page,
 }) => {
+  // Covers three complete dialog flows, which can pass 30 seconds on a busy machine.
+  test.slow()
   test.skip(
     !process.env.TEST_ADMIN_PASSWORD,
     "Set TEST_ADMIN_PASSWORD to enable key browser checks",
