@@ -66,7 +66,7 @@ Grant only the exact image or project this workflow publishes. Use separate keys
 
 ## Ownership and role limits
 
-- Every key belongs to the user who created it. That owner can list/rotate/revoke their keys; admins can list/rotate/revoke all keys. Secrets and secret hashes are never returned in key listings.
+- Every key belongs to the user who created it. That owner can list/extend/rotate/revoke their keys; admins can list/extend/rotate/revoke all keys. Secrets and secret hashes are never returned in key listings.
 - Viewers can create only pull keys. Maintainers/admins can create pull/push/delete grants, but the key never gains browser/admin privileges.
 - Effective registry actions are the intersection of **requested actions**, **key resource grants**, and the owner's **current role**. A demoted owner cannot keep write access through a previously created key.
 - Disabling the owner prevents future authentication with all their keys. Deleting an owner deletes their keys through the database foreign key.
@@ -81,18 +81,36 @@ Keys can expire or be explicitly revoked. Creation defaults to 90 days; the API 
 
 Revocation blocks **new token requests** immediately. Distribution validates already-issued JWTs without calling back to the app, so previously issued authorization can remain valid for up to five minutes. JWT expiry is also capped at the key's expiry: it cannot outlive an expiring key. Previously downloaded images cannot be revoked.
 
+### Extend a key's expiry
+
+1. Open **Automation keys**, open the key's actions menu (**⋯**), and choose **Extend expiry**.
+2. Choose the new expiration: 30 days, 90 days, 1 year, or no expiration. It counts from now, not from the current expiry, and the dialog shows the exact resulting date. Choices that would end before the current expiry are unavailable.
+3. Choose what happens to the secret:
+   - **Keep the current secret** (default): only the date changes. Pipelines keep working and no CI secret needs an update.
+   - **Also rotate the secret**: the key gets the new date and a new secret in one step. The old secret stops working immediately, with no grace period. Save the new secret from the one-time dialog and update your CI secret manager, as for a rotation.
+
+The key ID, Docker username, owner, name, and grants never change. The same people who can rotate a key can extend it.
+
+An **expired** key can be extended only with a new secret, so an old secret never starts working again. Revoked keys and keys of a disabled owner cannot be extended, and a key without an expiry has nothing to extend.
+
+Extending without rotating does not clear failed sign-in lockouts; rotating does. If two people change a key at the same time, a later expiry is never shortened and a revoked key stays revoked.
+
+If the dialog says **No reply from Dockyard**, the change may already be saved. Check the current expiry it shows before trying again. If you were also rotating, the old secret may have stopped working and the new one was never shown: close the dialog and use **Rotate** to get another secret. If the key is still expired, extend it again instead.
+
+### Rotate a key
+
 To rotate an active key in place:
 
 1. Open **Automation keys**, open the key's actions menu (**⋯**), choose **Rotate**, and confirm the warning.
-2. Save the new secret from the one-time dialog, or use **Download JSON**. The key ID, Docker username, owner, name, grants, and expiration stay unchanged; rotation does not extend its lifetime or permissions.
+2. Save the new secret from the one-time dialog, or use **Download JSON**. The key ID, Docker username, owner, name, grants, and expiration stay unchanged; rotation alone does not extend its lifetime or permissions.
 3. Update the CI secret manager immediately and sign in again with Docker. The old secret cannot obtain new registry tokens once rotation succeeds. There is **no overlap/grace period** for the old secret.
 4. Confirm the workflow succeeds. Already-issued registry JWTs may remain valid for up to five minutes, capped by the key's expiry.
 
-Only an active key can rotate: expired, revoked, and disabled-owner keys are rejected. If you lose the replacement secret, rotate the active key again; it cannot be recovered. Concurrent rotations are serialized, and only the most recently committed secret remains usable. Coordinate rotation with other operators.
+Only an active key can rotate: expired, revoked, and disabled-owner keys are rejected. To keep using an expired key, extend it with a new secret. If you lose the replacement secret, rotate the active key again; it cannot be recovered. Concurrent rotations are serialized, and only the most recently committed secret remains usable. Coordinate rotation with other operators.
 
 For a zero-downtime rollout, create a separate key with the same or narrower grants, update and verify the workflow, then revoke the old key instead of rotating it in place.
 
-Changing a user's password does not rotate their automation keys. Rotate or revoke those separately if a key or account is compromised. Key creation/rotation/revocation is recorded in audit history without secrets or hashes; registry pushes identify the key username in the actor field.
+Changing a user's password does not rotate their automation keys. Rotate or revoke those separately if a key or account is compromised. Key creation/extension/rotation/revocation is recorded in audit history without secrets or hashes; extensions show the old and new expiry and whether the secret was rotated; registry pushes identify the key username in the actor field.
 
 ## Management API
 
@@ -101,6 +119,7 @@ These routes require a normal browser session; keys cannot use them to mint more
 - `GET /api/keys`: own key metadata, or all keys for an admin.
 - `POST /api/keys`: create an owner-bound key and return the secret once.
 - `POST /api/keys/<uuid>/rotate`: rotate an owned active key, or any active key for an admin. Takes no body and returns the replacement credentials once with `Cache-Control: no-store`. Other users' keys return 404; inactive keys return 409. The key itself cannot authorize this request.
+- `POST /api/keys/<uuid>/extend`: extend an owned key's expiry, or any key's for an admin. The body is described below. Returns the key's details with `Cache-Control: no-store`, plus the replacement `secret` once when rotating. Other users' keys return 404. Revoked, disabled-owner, and non-expiring keys, expired keys without `rotate`, and dates that are not later than the current expiry return 409. The key itself cannot authorize this request.
 - `DELETE /api/keys/<uuid>`: revoke an owned key, or any key for an admin.
 
 Creation accepts:
@@ -113,6 +132,12 @@ Creation accepts:
   ],
   "expiresAt": "2027-01-01T00:00:00Z"
 }
+```
+
+Extension requires both fields. `expiresAt` follows the same limits as creation: a future date up to one year away, or `null` for no expiration. With `"rotate": true`, the new date and new secret are saved together or not at all:
+
+```json
+{ "expiresAt": "2027-06-01T00:00:00Z", "rotate": false }
 ```
 
 Choose an actual future expiration when using the API. Browser writes require an exact `Origin` match with `APP_URL`, and raw registry automation uses Docker's Basic-to-bearer token exchange rather than session cookies.

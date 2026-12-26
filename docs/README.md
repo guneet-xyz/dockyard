@@ -20,7 +20,7 @@ Read [Image and tag pull counts](pull-counts.md) for the fetch metric definition
 
 Read [CI/CD and releases](releases.md) for GitHub Actions setup, registry secrets, conventional commits, multi-architecture image tags, and release recovery.
 
-Read [Automation keys](automation-keys.md) for project/image-scoped CI credentials, Docker login, expiry, revocation, and workflow examples.
+Read [Automation keys](automation-keys.md) for project/image-scoped CI credentials, Docker login, expiry and extension, revocation, and workflow examples.
 
 Read [Projects and images](projects.md) for the `project/image` naming policy, project visibility, confirmed image/project deletion, and legacy repository compatibility.
 

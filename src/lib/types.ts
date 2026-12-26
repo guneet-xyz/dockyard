@@ -83,6 +83,12 @@ export type AuditEvent = {
   action: string
   target: string
   createdAt: string
+  extension: KeyExtension | null
+}
+export type KeyExtension = {
+  previousExpiresAt: string | null
+  expiresAt: string | null
+  rotated: boolean
 }
 export type RegistryOverview = {
   repositories: Repository[]

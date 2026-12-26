@@ -2,7 +2,11 @@ import { desc, eq } from "drizzle-orm"
 import { NextResponse } from "next/server"
 import { z } from "zod"
 
-import { generateKeyCredentials, keyUsername } from "@/lib/access-keys"
+import {
+  assertExpiryAllowed,
+  generateKeyCredentials,
+  keyUsername,
+} from "@/lib/access-keys"
 import { audit, requireUser } from "@/lib/auth"
 import { config } from "@/lib/config"
 import { db } from "@/lib/db"
@@ -125,15 +129,7 @@ export async function POST(request: Request) {
         : input.expiresAt
           ? new Date(input.expiresAt)
           : null
-    if (
-      expiresAt &&
-      (expiresAt.getTime() <= Date.now() + 1000 ||
-        expiresAt.getTime() > Date.now() + 366 * 24 * 60 * 60 * 1000)
-    )
-      throw new HttpError(
-        400,
-        "Expiry must be in the future and within one year.",
-      )
+    assertExpiryAllowed(expiresAt)
     const credentials = generateKeyCredentials()
     await db().insert(accessKeys).values({
       id: credentials.id,
