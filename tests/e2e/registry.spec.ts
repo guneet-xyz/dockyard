@@ -1006,6 +1006,203 @@ test("unsaved extensions with no usable reply can be tried again", async ({
   expect(await authenticates(active.username, active.secret)).toBe(200)
 })
 
+async function openExtendDialog(page: Page, key: { name: string }) {
+  await page.goto("/keys")
+  await page.getByLabel("Search keys", { exact: true }).fill(key.name)
+  await page
+    .getByRole("button", { name: `Actions for ${key.name}`, exact: true })
+    .click()
+  await page.getByRole("menuitem", { name: "Extend expiry" }).click()
+  const dialog = page.getByRole("dialog", { name: "Extend expiry" })
+  return {
+    dialog,
+    alert: dialog.getByRole("alert"),
+    select: dialog.getByRole("combobox", { name: "New expiration" }),
+    submit: dialog.getByRole("button", { name: "Extend expiry" }),
+  }
+}
+
+test("extending a key never starts with no expiration", async ({ page }) => {
+  test.skip(
+    !process.env.TEST_ADMIN_PASSWORD,
+    "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+  )
+  const { suffix, createKey, metadata } = await setUpKeys(page)
+  const key = await createKey(`extend-long-${suffix}`, 365.5 * day)
+  let requests = 0
+  await page.route(`**/api/keys/${key.id}/extend`, (route) => {
+    requests++
+    return route.continue()
+  })
+  const { dialog, select, submit } = await openExtendDialog(page, key)
+  await expect(select).toHaveText("Choose a new expiration")
+  await expect(select).toHaveAccessibleDescription(
+    /"No expiration" is the only longer choice/,
+  )
+  await expect(dialog.getByText("New expiry", { exact: true })).toHaveCount(0)
+  await expect(submit).toBeDisabled()
+  await expect(submit).toHaveAccessibleDescription(
+    "To extend this key, choose a new expiration above.",
+  )
+  await dialog
+    .locator("form")
+    .evaluate((form) => (form as HTMLFormElement).requestSubmit())
+  await page.waitForTimeout(500)
+  expect(requests).toBe(0)
+  expect((await metadata(key.id)).expiresAt).toBe(key.expiresAt)
+
+  // The user can still choose it.
+  await select.click()
+  await page.getByRole("option", { name: "No expiration", exact: true }).click()
+  await expect(submit).toBeEnabled()
+  await expect(submit).toHaveAccessibleDescription("")
+  await submit.click()
+  await expect(dialog).toHaveCount(0)
+  expect(requests).toBe(1)
+  expect((await metadata(key.id)).expiresAt).toBeNull()
+})
+
+test("a readable server error keeps the advice and never picks a longer duration", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.TEST_ADMIN_PASSWORD,
+    "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+  )
+  const { suffix, createKey, metadata } = await setUpKeys(page)
+  const saved = await createKey(`extend-500-saved-${suffix}`, 5 * day)
+  const unsaved = await createKey(`extend-500-unsaved-${suffix}`, 5 * day)
+  const error = "Something went wrong. Check the service logs and try again."
+  const advice =
+    "The expiry may already have changed. Check the current expiry before trying again."
+  let requests = 0
+  for (const key of [saved, unsaved])
+    await page.route(`**/api/keys/${key.id}/extend`, async (route) => {
+      requests++
+      if (key === saved) await route.fetch()
+      await route.fulfill({ status: 500, json: { error } })
+    })
+
+  // The change was saved before the error.
+  let { dialog, alert, select, submit } = await openExtendDialog(page, saved)
+  await select.click()
+  await page.getByRole("option", { name: "1 year", exact: true }).click()
+  await submit.click()
+  await expect(alert).toContainText(error)
+  await expect(alert).toContainText(advice)
+  await expect(alert).toContainText("Current expiry:")
+  await expect(alert).not.toContainText("No reply from Dockyard.")
+  await expect(select).toHaveText("Choose a new expiration")
+  await expect(submit).toBeDisabled()
+  const { expiresAt } = await metadata(saved.id)
+  expect(expiresAt).not.toBe(saved.expiresAt)
+  await submit.click({ force: true })
+  await dialog
+    .locator("form")
+    .evaluate((form) => (form as HTMLFormElement).requestSubmit())
+  await page.waitForTimeout(500)
+  expect(requests).toBe(1)
+  expect((await metadata(saved.id)).expiresAt).toBe(expiresAt)
+
+  // The change was not saved, so the same choice can be sent again.
+  ;({ dialog, alert, select, submit } = await openExtendDialog(page, unsaved))
+  await submit.click()
+  await expect(alert).toContainText(error)
+  await expect(alert).toContainText(advice)
+  await expect(alert).toContainText("Current expiry:")
+  await expect(select).toContainText("90 days")
+  await expect(submit).toBeEnabled()
+  expect((await metadata(unsaved.id)).expiresAt).toBe(unsaved.expiresAt)
+  await page.unroute(`**/api/keys/${unsaved.id}/extend`)
+  await submit.click()
+  await expect(dialog).toHaveCount(0)
+  expect(
+    Math.abs(
+      new Date((await metadata(unsaved.id)).expiresAt).getTime() -
+        Date.now() -
+        90 * day,
+    ),
+  ).toBeLessThan(60000)
+})
+
+for (const { reply, message } of [
+  { reply: "a lost reply", message: "No reply from Dockyard." },
+  { reply: "a server error", message: "Something went wrong." },
+])
+  test(`${reply} while extending on a short phone shows the message with the buttons`, async ({
+    page,
+  }) => {
+    test.skip(
+      !process.env.TEST_ADMIN_PASSWORD,
+      "Set TEST_ADMIN_PASSWORD to enable key browser checks",
+    )
+    const { suffix, createKey } = await setUpKeys(page)
+    const key = await createKey(`extend-short-${suffix}`, 5 * day)
+    await page.setViewportSize({ width: 375, height: 667 })
+    const { dialog, alert, select, submit } = await openExtendDialog(page, key)
+    const cancel = dialog.getByRole("button", { name: "Cancel" })
+    const expectMessageAndButtons = async () => {
+      await expect(alert).toBeInViewport({ ratio: 1 })
+      await expect(cancel).toBeInViewport({ ratio: 1 })
+      await expect(submit).toBeInViewport({ ratio: 1 })
+      await expect
+        .poll(() =>
+          dialog.evaluate(
+            (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+          ),
+        )
+        .toBeLessThan(1)
+      await expect(alert).toBeFocused()
+    }
+    let save = true
+    await page.route(`**/api/keys/${key.id}/extend`, async (route) => {
+      if (save) await route.fetch()
+      if (reply === "a lost reply") await route.abort()
+      else await route.fulfill({ status: 500, json: { error: message } })
+    })
+
+    // The key list cannot be refreshed yet, so the message changes later.
+    const blockList = () =>
+      page.route("**/api/keys", (route) => route.abort("connectionfailed"))
+    save = false
+    await blockList()
+    await submit.click()
+    await expect(alert).toContainText(message)
+    await expect(alert).toContainText("Checking the current expiry…")
+    await expectMessageAndButtons()
+
+    // A late refresh must not move the dialog after the user scrolled it.
+    await dialog.hover()
+    await page.mouse.wheel(0, -2000)
+    await expect.poll(() => dialog.evaluate((el) => el.scrollTop)).toBe(0)
+    await page.unroute("**/api/keys")
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("visibilitychange"))
+    })
+    await expect(alert).toContainText("Current expiry:")
+    await page.waitForTimeout(300)
+    expect(await dialog.evaluate((el) => el.scrollTop)).toBe(0)
+
+    // Trying again shows the message and buttons again, also once it changes.
+    save = true
+    await select.click()
+    await page.getByRole("option", { name: "1 year", exact: true }).click()
+    await blockList()
+    await submit.click()
+    await expect(alert).toContainText("Checking the current expiry…")
+    await expectMessageAndButtons()
+    await page.unroute("**/api/keys")
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("visibilitychange"))
+    })
+    await expect(alert).toContainText("Current expiry:")
+    await expect(submit).toBeDisabled()
+    await expect(submit).toHaveAccessibleDescription(
+      "To extend this key, choose a new expiration above.",
+    )
+    await expectMessageAndButtons()
+  })
+
 test("image and project deletion require typed confirmation, survive errors, and stay deleted", async ({
   page,
 }) => {

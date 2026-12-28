@@ -2,7 +2,14 @@
 
 import { useQueryClient } from "@tanstack/react-query"
 import { AlertTriangle, CalendarClock, Loader2 } from "lucide-react"
-import { useEffect, useId, useRef, useState, type ReactNode } from "react"
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { toast } from "sonner"
 
 import { api, ApiError } from "@/lib/api-client"
@@ -102,7 +109,30 @@ function LostReplyMessage({
   refreshed: boolean
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => ref.current?.focus(), [lost.listedAt])
+  // Where the dialog was last scrolled to, by this component or by the user.
+  const position = useRef(0)
+  const revealedAt = useRef<number | null>(null)
+  useEffect(() => {
+    const dialog = ref.current?.closest('[role="dialog"]')
+    if (!dialog) return
+    const onScroll = () => (position.current = dialog.scrollTop)
+    dialog.addEventListener("scroll", onScroll)
+    return () => dialog.removeEventListener("scroll", onScroll)
+  }, [])
+  // On short screens, show this message together with the buttons below it. The
+  // refreshed advice can be longer, so repeat this unless the user has scrolled.
+  useLayoutEffect(() => {
+    const alert = ref.current
+    const dialog = alert?.closest('[role="dialog"]')
+    if (!alert || !dialog) return
+    if (refreshed && position.current !== revealedAt.current) return
+    const top =
+      alert.getBoundingClientRect().top - dialog.getBoundingClientRect().top
+    // Stops at the end, or earlier if the start of a long message would be cut off.
+    dialog.scrollTop += top - 24
+    position.current = revealedAt.current = dialog.scrollTop
+  }, [lost.listedAt, refreshed])
+  useEffect(() => ref.current?.focus({ preventScroll: true }), [lost.listedAt])
   const unchanged = refreshed && keyInfo.expiresAt === lost.previousExpiresAt
   function advice() {
     if (!lost.rotate)
@@ -155,11 +185,15 @@ export function ExtendKeyDialog({
   // Fixed while the dialog is open, so the date shown is exactly the date sent.
   const [openedAt] = useState(() => Date.now())
   const [chosen, setChosen] = useState<KeyDuration | null>(() => {
-    const available = KEY_DURATIONS.map((option) => option.value).filter(
-      (value) => isLaterExpiry(expiryFor(value, openedAt), keyInfo.expiresAt),
+    // Only the user may choose "No expiration", even if nothing else is left.
+    const defaults: KeyDuration[] = ["90", "365"]
+    return (
+      defaults.find((value) =>
+        isLaterExpiry(expiryFor(value, openedAt), keyInfo.expiresAt),
+      ) ?? null
     )
-    return available.includes("90") ? "90" : (available[0] ?? null)
   })
+  const [cleared, setCleared] = useState(false)
   const [rotateChosen, setRotateChosen] = useState(false)
   const [pending, setPending] = useState(false)
   const [lost, setLost] = useState<LostReply | null>(null)
@@ -179,7 +213,11 @@ export function ExtendKeyDialog({
   )
   const extendable = options.some((option) => option.available)
   // Never fall back to another duration: only the user may choose a longer one.
-  if (chosen && !selected) setChosen(null)
+  if (chosen && !selected) {
+    setChosen(null)
+    setCleared(true)
+  }
+  const needsChoice = extendable && !selected
   const blocked = pending || !selected || (lost !== null && !refreshed)
   async function extend() {
     if (blocked || !selected) return
@@ -287,8 +325,10 @@ export function ExtendKeyDialog({
             >
               {!extendable
                 ? "This key does not expire, so there is nothing to extend."
-                : !selected
-                  ? "Your earlier choice would not extend the current expiry. Choose again."
+                : needsChoice
+                  ? cleared
+                    ? "Your earlier choice would not extend the current expiry. Choose again."
+                    : 'This key already lasts for another year or more, so "No expiration" is the only longer choice.'
                   : options.every((option) => option.available)
                     ? "Counted from now, not from the current expiry."
                     : "Counted from now. Choices that end before the current expiry are unavailable."}
@@ -348,24 +388,40 @@ export function ExtendKeyDialog({
               refreshed={refreshed}
             />
           )}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={pending}
-              onClick={onClose}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={blocked}>
-              {pending ? (
-                <Loader2 className="animate-spin" />
-              ) : (
-                <CalendarClock />
-              )}
-              {rotate ? "Extend and rotate" : "Extend expiry"}
-            </Button>
-          </DialogFooter>
+          <div>
+            {needsChoice && (
+              <p
+                id="extend-needs-choice"
+                className="text-xs leading-relaxed text-muted-foreground sm:text-right"
+              >
+                To extend this key, choose a new expiration above.
+              </p>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={pending}
+                onClick={onClose}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={blocked}
+                aria-describedby={
+                  needsChoice ? "extend-needs-choice" : undefined
+                }
+              >
+                {pending ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <CalendarClock />
+                )}
+                {rotate ? "Extend and rotate" : "Extend expiry"}
+              </Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>
