@@ -84,7 +84,7 @@ Revocation blocks **new token requests** immediately. Distribution validates alr
 ### Extend a key's expiry
 
 1. Open **Automation keys**, open the key's actions menu (**⋯**), and choose **Extend expiry**.
-2. Choose the new expiration: 30 days, 90 days, 1 year, or no expiration. It counts from now, not from the current expiry, and the dialog shows the exact resulting date. Choices that would end before the current expiry are unavailable.
+2. Choose the new expiration: 30 days, 90 days, 1 year, or no expiration. It counts from now, not from the current expiry, and the dialog shows the exact resulting date. Choices that would end before the current expiry are unavailable. **No expiration** is never selected for you, even if it is the only choice left.
 3. Choose what happens to the secret:
    - **Keep the current secret** (default): only the date changes. Pipelines keep working and no CI secret needs an update.
    - **Also rotate the secret**: the key gets the new date and a new secret in one step. The old secret stops working immediately, with no grace period. Save the new secret from the one-time dialog and update your CI secret manager, as for a rotation.
