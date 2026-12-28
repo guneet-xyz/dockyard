@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/guneet-xyz/dockyard/compare/v0.6.0...v0.6.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* require a choice before extending a key to no expiration ([#51](https://github.com/guneet-xyz/dockyard/issues/51)) ([332b2db](https://github.com/guneet-xyz/dockyard/commit/332b2db3ef45769e4bd4b97b32cd3ea254964dce)), closes [#48](https://github.com/guneet-xyz/dockyard/issues/48)
+
 ## [0.6.0](https://github.com/guneet-xyz/dockyard/compare/v0.5.1...v0.6.0) (2026-12-26)
 
 
